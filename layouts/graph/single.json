@@ -1,0 +1,37 @@
+{{- $redirects := "" -}}
+{{- if fileExists "static/_redirects" -}}
+  {{- $redirects = readFile "static/_redirects" -}}
+{{- end -}}
+{{- $pages := slice -}}
+{{- range .Site.RegularPages -}}
+  {{- $p := .RelPermalink -}}
+  {{- if and (ne $p "/search/") (ne $p "/graph/") (ne $p "/chat/") -}}
+    {{- $hasLinks := or (eq $p "/moments/") (gt (len (findRE `href=["'](?:/|\.\.?/|https?://(?:www\.)?shitao5\.org|https?://shitao\.netlify\.app)` .Content 1)) 0) -}}
+    {{- $section := "other" -}}
+    {{- if eq $p "/about/" -}}
+      {{- $section = "about" -}}
+    {{- else if eq $p "/moments/" -}}
+      {{- $section = "moments" -}}
+    {{- else if hasPrefix $p "/posts/" -}}
+      {{- $section = "posts" -}}
+    {{- else if hasPrefix $p "/summary/" -}}
+      {{- $section = "summary" -}}
+    {{- else if hasPrefix $p "/excerpt/" -}}
+      {{- $section = "excerpt" -}}
+    {{- end -}}
+    {{- $date := "" -}}
+    {{- if not .Date.IsZero -}}
+      {{- $date = .Date.Format "2006-01-02" -}}
+    {{- end -}}
+    {{- $entry := dict
+      "id" $p
+      "url" $p
+      "title" (.Title | markdownify | plainify)
+      "section" $section
+      "date" $date
+      "html" (cond $hasLinks .Content "")
+    -}}
+    {{- $pages = $pages | append $entry -}}
+  {{- end -}}
+{{- end -}}
+{{- dict "redirects" $redirects "pages" $pages | jsonify -}}

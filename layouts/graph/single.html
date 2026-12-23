@@ -1,0 +1,55 @@
+{{ partial "header.html" . }}
+
+{{- $graphCSSHash := printf "%.12s" (sha256 (readFile "static/css/graph.css")) -}}
+<link rel="stylesheet" href="{{ "css/graph.css" | relURL }}?v={{ $graphCSSHash }}">
+
+<main class="graph-stage" id="graph-stage" data-graph-url="{{ "graph-data.json" | relURL }}" data-fallback-url="{{ "graph/index.json" | relURL }}" aria-label="博客文章引用图谱">
+  <canvas id="graph-canvas" class="graph-canvas"></canvas>
+
+  <button type="button" class="graph-exit" id="graph-exit" aria-label="退出图谱 (ESC)">
+    <span>退出</span>
+    <kbd>ESC</kbd>
+  </button>
+
+  <div class="graph-toolbar" role="toolbar" aria-label="图谱筛选与控制">
+    <div class="graph-legend" id="graph-legend" aria-label="栏目筛选"></div>
+    <span class="graph-toolbar__divider" aria-hidden="true"></span>
+    <button type="button" class="graph-btn" id="graph-toggle-isolated" aria-pressed="false" title="仅显示有引用关联的页面">
+      仅看有关联
+    </button>
+    <button type="button" class="graph-btn" id="graph-reset-view" title="重置视角">
+      重置
+    </button>
+  </div>
+
+  <article class="graph-article-popover" id="graph-article-popover" hidden aria-label="文章原文预览">
+    <div class="graph-article-popover__header">
+      <div class="graph-article-popover__meta">
+        <span class="graph-badge" id="graph-article-badge"></span>
+        <time class="graph-article-popover__date" id="graph-article-date"></time>
+        <span class="graph-article-popover__stats" id="graph-article-stats"></span>
+      </div>
+      <div class="graph-article-popover__controls">
+        <a class="graph-article-popover__open" id="graph-article-link" href="#">打开原文 →</a>
+        <button type="button" class="graph-card__close graph-article-popover__close" id="graph-article-close" aria-label="关闭预览">&times;</button>
+      </div>
+    </div>
+    <h2 class="graph-article-popover__title" id="graph-article-title"></h2>
+    <div class="graph-article-popover__body" id="graph-article-body"></div>
+  </article>
+
+  <div class="graph-quote-popover" id="graph-quote-popover" hidden role="tooltip">
+    <div class="graph-quote-popover__header">
+      <span class="graph-quote-popover__source" id="graph-quote-source"></span>
+      <span class="graph-quote-popover__arrow" aria-hidden="true">→</span>
+      <span class="graph-quote-popover__target" id="graph-quote-target"></span>
+      <button type="button" class="graph-card__close graph-quote-popover__close" id="graph-quote-close" aria-label="关闭引文">&times;</button>
+    </div>
+    <div class="graph-quote-popover__list" id="graph-quote-list"></div>
+  </div>
+</main>
+
+{{- $graphScriptHash := printf "%.12s" (sha256 (readFile "static/js/graph.js")) -}}
+<script src="{{ "js/graph.js" | relURL }}?v={{ $graphScriptHash }}" defer></script>
+
+{{ partial "footer.html" . }}

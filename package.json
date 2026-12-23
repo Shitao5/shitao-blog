@@ -4,9 +4,11 @@
   "scripts": {
     "postbuild:anchors": "node scripts/transliterate-heading-anchors.mjs public",
     "postbuild:moments": "node scripts/sort-moments.mjs public",
+    "postbuild:graph": "node scripts/build-graph.mjs public",
     "test:anchors": "node --test scripts/transliterate-heading-anchors.test.mjs",
     "test:moments": "node --test scripts/sort-moments.test.mjs",
-    "test": "npm run test:anchors && npm run test:moments"
+    "test:graph": "node --test scripts/build-graph.test.mjs",
+    "test": "npm run test:anchors && npm run test:moments && npm run test:graph"
   },
   "dependencies": {
     "parse5": "7.3.0",

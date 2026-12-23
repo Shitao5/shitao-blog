@@ -38,15 +38,18 @@ menu:
     - name: 书摘
       url: "/excerpt/"
       weight: 6
+    - name: 图谱
+      url: "/graph/"
+      weight: 7
     - name: 搜索
       url: "/search/"
-      weight: 7
+      weight: 8
     # - name: 👋对话
     #   url: "/chat/"
-    #   weight: 8
+    #   weight: 9
     - name: 🎯订阅
       url: "/index.xml"
-      weight: 9
+      weight: 10
 
 params:
   description: "吴诗涛的个人博客，记录工作实践、思考沉淀、技术探索与生活随笔。"
