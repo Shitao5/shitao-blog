@@ -16,36 +16,3 @@
 
 {{ partial "custom_css.html" (apply .Site.Params.customCSS "print" "utils/" ".") }}
 {{ partial "custom_css.html" .Params.customCSS }}
-<style>
-html.graph-reassembling body > *:not(.nav-top):not(.graph-explosion-canvas),
-html.graph-reassembling .nav-top .menu,
-html.graph-reassembling .nav-top::after {
-  opacity: 0 !important;
-}
-html.graph-reassembling .crop-h,
-html.graph-reassembling .crop-v,
-html.graph-reassembling .crop-c {
-  opacity: 0 !important;
-}
-</style>
-<script>
-(function () {
-  try {
-    var p = location.pathname.endsWith('/') ? location.pathname : location.pathname + '/';
-    if (p === '/graph/') return;
-    if (matchMedia('(max-width: 767px)').matches || matchMedia('(pointer: coarse)').matches) return;
-    if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
-    var raw = sessionStorage.getItem('shitao-graph-reverse');
-    if (!raw) return;
-    var data = JSON.parse(raw);
-    if (!data || Date.now() - data.ts > 5000) {
-      sessionStorage.removeItem('shitao-graph-reverse');
-      return;
-    }
-    document.documentElement.classList.add('graph-reassembling');
-    setTimeout(function () {
-      document.documentElement.classList.remove('graph-reassembling');
-    }, 1800);
-  } catch (e) {}
-})();
-</script>

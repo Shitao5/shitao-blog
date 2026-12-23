@@ -51,6 +51,15 @@
 {{- if or $has_toc $has_code (in .Content "</table>") -}}
 <script src="{{ "vendor/xiee-utils/js/fullwidth.min.js" | relURL }}" defer></script>
 {{ end }}
+{{- $graphCSSHash := printf "%.12s" (sha256 (readFile "static/css/graph.css")) -}}
+{{- $graphScriptHash := printf "%.12s" (sha256 (readFile "static/js/graph.js")) -}}
 {{- $graphTransitionHash := printf "%.12s" (sha256 (readFile "static/js/graph-transition.js")) -}}
-<script src="{{ "js/graph-transition.js" | relURL }}?v={{ $graphTransitionHash }}" defer></script>
+<script
+  src="{{ "js/graph-transition.js" | relURL }}?v={{ $graphTransitionHash }}"
+  data-graph-css="{{ "css/graph.css" | relURL }}?v={{ $graphCSSHash }}"
+  data-graph-js="{{ "js/graph.js" | relURL }}?v={{ $graphScriptHash }}"
+  data-graph-data="{{ "graph-data.json" | relURL }}"
+  data-graph-fallback="{{ "graph/index.json" | relURL }}"
+  defer
+></script>
 {{- partial "foot_extra.html" . -}}

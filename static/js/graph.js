@@ -1,11 +1,10 @@
 (() => {
-  const STORAGE_KEY = 'shitao-graph-transition';
-  const REVERSE_KEY = 'shitao-graph-reverse';
   const RETURN_KEY = 'shitao-graph-return';
   const GRAPH_PATH = '/graph/';
-  const COALESCE_DURATION_MS = 600;
-  const DIRECT_BLOOM_MS = 560;
-  const REVERSE_BURST_MS = 350;
+  const ENTER_DURATION_MS = 420;
+  const EXIT_DURATION_MS = 340;
+  const STANDALONE_EXIT_DURATION_MS = 240;
+  const DIVE_DURATION_MS = 220;
 
   const SECTION_META = {
     about: { label: '关于', order: 1, light: '#9e4738', dark: '#d97c6c' },
@@ -40,43 +39,17 @@
     /\.(?:png|jpe?g|gif|webp|avif|svg|ico|pdf|xlsx?|docx?|pptx?|zip|tar|gz|mp3|mp4|mov|webm|xml|json|css|js|txt)$/i;
   const BLOCK_TAGS = new Set(['p', 'li', 'blockquote', 'td', 'th', 'dd', 'dt', 'figcaption']);
 
-  const stage = document.getElementById('graph-stage');
-  const canvas = document.getElementById('graph-canvas');
-  const exitBtn = document.getElementById('graph-exit');
-  const legendEl = document.getElementById('graph-legend');
-  const toggleIsolatedBtn = document.getElementById('graph-toggle-isolated');
-  const resetViewBtn = document.getElementById('graph-reset-view');
-
-  const articlePopoverEl = document.getElementById('graph-article-popover');
-  const articleBadgeEl = document.getElementById('graph-article-badge');
-  const articleDateEl = document.getElementById('graph-article-date');
-  const articleStatsEl = document.getElementById('graph-article-stats');
-  const articleTitleEl = document.getElementById('graph-article-title');
-  const articleBodyEl = document.getElementById('graph-article-body');
-  const articleLinkEl = document.getElementById('graph-article-link');
-  const articleCloseBtn = document.getElementById('graph-article-close');
-
-  const quotePopoverEl = document.getElementById('graph-quote-popover');
-  const quoteSourceEl = document.getElementById('graph-quote-source');
-  const quoteTargetEl = document.getElementById('graph-quote-target');
-  const quoteListEl = document.getElementById('graph-quote-list');
-  const quoteCloseBtn = document.getElementById('graph-quote-close');
-
-  if (!stage || !canvas) return;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return;
-
   const darkMedia = window.matchMedia('(prefers-color-scheme: dark)');
   const reducedMotionMedia = window.matchMedia('(prefers-reduced-motion: reduce)');
   const mobileMedia = window.matchMedia('(max-width: 767px)');
-  const coarseMedia = window.matchMedia('(pointer: coarse)');
+
+  // Module-level caches so hovering/reopening the overlay is instantaneous.
+  const layoutCache = new Map();
+  const pageHtmlCache = new Map();
+  const articlePreviewCache = new Map();
 
   function isDark() {
     return darkMedia.matches;
-  }
-
-  function isTouchLike() {
-    return mobileMedia.matches || coarseMedia.matches;
   }
 
   function sectionColor(section) {
@@ -121,12 +94,16 @@
     };
   }
 
-  function easeOutCubic(t) {
-    return 1 - Math.pow(1 - t, 3);
-  }
-
   function easeInOutCubic(t) {
     return t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2;
+  }
+
+  function easeOutExpo(t) {
+    return t >= 1 ? 1 : 1 - Math.pow(2, -10 * t);
+  }
+
+  function easeOutQuart(t) {
+    return 1 - Math.pow(1 - t, 4);
   }
 
   function normalizePath(pathname) {
@@ -134,20 +111,19 @@
     return pathname.endsWith('/') ? pathname : `${pathname}/`;
   }
 
-  function consumeTransitionSnapshot() {
+  function isSameOriginPage(url, originPath) {
+    if (!originPath) return false;
     try {
-      const raw = sessionStorage.getItem(STORAGE_KEY);
-      if (!raw) return null;
-      sessionStorage.removeItem(STORAGE_KEY);
-      const parsed = JSON.parse(raw);
-      if (!parsed || Date.now() - parsed.ts > 5000) return null;
-      return parsed;
+      const parsed = new URL(url, window.location.origin);
+      if (parsed.origin !== window.location.origin) return false;
+      if (normalizePath(parsed.pathname) !== normalizePath(originPath)) return false;
+      return !parsed.hash || parsed.hash === window.location.hash;
     } catch {
-      return null;
+      return false;
     }
   }
 
-  function resolveReturnUrl(snapshot) {
+  function resolveReturnUrl() {
     try {
       const stored = sessionStorage.getItem(RETURN_KEY);
       if (stored && stored.startsWith('/')) {
@@ -158,10 +134,6 @@
       }
     } catch {
       // Ignore storage errors.
-    }
-
-    if (snapshot?.fromHref && snapshot.fromHref.startsWith('/')) {
-      return snapshot.fromHref;
     }
 
     if (document.referrer) {
@@ -554,10 +526,7 @@
     return { nodes, edges };
   }
 
-  async function loadGraphPayload() {
-    const dataUrl = stage.dataset.graphUrl || '/graph-data.json';
-    const fallbackUrl = stage.dataset.fallbackUrl || '/graph/index.json';
-
+  async function loadGraphPayload(dataUrl, fallbackUrl) {
     try {
       const res = await fetch(dataUrl, { credentials: 'same-origin' });
       if (res.ok) {
@@ -578,11 +547,267 @@
     return buildGraphFromHugoJson(raw);
   }
 
-  // ---- On-demand article HTML preview loader & sanitizer ----
-  const pageHtmlCache = new Map();
-  const articlePreviewCache = new Map();
-  let activePreviewReqId = 0;
+  function nodeRadius(node) {
+    if (node.degree === 0) return 3.6;
+    return Math.min(14.5, 4.8 + Math.sqrt(node.degree) * 2.05);
+  }
 
+  function stepConnectedForces(connected, edges, alpha, dragNode = null) {
+    const count = connected.length;
+    for (let i = 0; i < count; i += 1) {
+      const a = connected[i];
+      for (let j = i + 1; j < count; j += 1) {
+        const b = connected[j];
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        let distSq = dx * dx + dy * dy;
+        if (distSq < 1) {
+          dx = (Math.random() - 0.5) * 2;
+          dy = (Math.random() - 0.5) * 2;
+          distSq = dx * dx + dy * dy;
+        }
+        const dist = Math.sqrt(distSq);
+
+        const repulse = (1550 + (a.r + b.r) * 125) / distSq;
+        const fx = (dx / dist) * repulse * alpha;
+        const fy = (dy / dist) * repulse * alpha;
+
+        if (a !== dragNode) {
+          a.vx -= fx;
+          a.vy -= fy;
+        }
+        if (b !== dragNode) {
+          b.vx += fx;
+          b.vy += fy;
+        }
+
+        const minDist = a.r + b.r + 20;
+        if (dist < minDist) {
+          const push = ((minDist - dist) / dist) * 0.42;
+          const px = dx * push;
+          const py = dy * push;
+          if (a !== dragNode) {
+            a.x -= px;
+            a.y -= py;
+          }
+          if (b !== dragNode) {
+            b.x += px;
+            b.y += py;
+          }
+        }
+      }
+    }
+
+    for (const edge of edges) {
+      const a = edge.sourceNode;
+      const b = edge.targetNode;
+      const dx = b.x - a.x;
+      const dy = b.y - a.y;
+      const dist = Math.hypot(dx, dy) || 1;
+      const rest = 88 + (a.r + b.r) * 2.4;
+      const force = ((dist - rest) / dist) * 0.068 * alpha;
+      const fx = dx * force;
+      const fy = dy * force;
+      if (a !== dragNode) {
+        a.vx += fx;
+        a.vy += fy;
+      }
+      if (b !== dragNode) {
+        b.vx -= fx;
+        b.vy -= fy;
+      }
+    }
+
+    for (const n of connected) {
+      if (n === dragNode) {
+        n.vx = 0;
+        n.vy = 0;
+        continue;
+      }
+      const pull = n.degree >= 6 ? 0.022 : 0.011;
+      n.vx -= n.x * pull * alpha;
+      n.vy -= n.y * pull * alpha;
+      n.vx *= 0.82;
+      n.vy *= 0.82;
+      n.x += n.vx;
+      n.y += n.vy;
+    }
+  }
+
+  function computeBaseLayout(rawNodes, rawEdges) {
+    const rand = seededRandom(20260829);
+    const nodes = rawNodes.map((n) => ({
+      ...n,
+      r: nodeRadius(n),
+      x: 0,
+      y: 0,
+      vx: 0,
+      vy: 0,
+      homeX: 0,
+      homeY: 0,
+      phase: rand() * Math.PI * 2,
+    }));
+
+    const nodeMap = new Map(nodes.map((n) => [n.id, n]));
+    const edges = [];
+
+    for (const e of rawEdges) {
+      const sourceNode = nodeMap.get(e.source);
+      const targetNode = nodeMap.get(e.target);
+      if (!sourceNode || !targetNode) continue;
+      edges.push({ source: e.source, target: e.target, quotes: e.quotes, bidirectional: e.bidirectional, sourceNode, targetNode });
+    }
+
+    const connected = nodes.filter((n) => n.degree > 0);
+    const isolated = nodes.filter((n) => n.degree === 0);
+
+    const sectionAngles = {
+      summary: -Math.PI * 0.5,
+      posts: Math.PI * 0.15,
+      excerpt: Math.PI * 0.85,
+      moments: -Math.PI * 0.1,
+      about: -Math.PI * 0.85,
+      other: Math.PI * 0.55,
+    };
+
+    for (let i = 0; i < connected.length; i += 1) {
+      const node = connected[i];
+      const baseAngle = sectionAngles[node.section] ?? 0;
+      const spread = (rand() - 0.5) * 2.1;
+      const dist = node.degree >= 8 ? 35 + rand() * 55 : 80 + rand() * 190;
+      node.x = Math.cos(baseAngle + spread) * dist;
+      node.y = Math.sin(baseAngle + spread) * dist;
+    }
+
+    const ticks = 210;
+    for (let t = 0; t < ticks; t += 1) {
+      const alpha = 1 - t / ticks;
+      stepConnectedForces(connected, edges, alpha * 0.85 + 0.08, null);
+    }
+
+    if (connected.length > 0) {
+      let cx = 0;
+      let cy = 0;
+      for (const n of connected) {
+        cx += n.x;
+        cy += n.y;
+      }
+      cx /= connected.length;
+      cy /= connected.length;
+      for (const n of connected) {
+        n.x -= cx;
+        n.y -= cy;
+        n.vx = 0;
+        n.vy = 0;
+        n.homeX = n.x;
+        n.homeY = n.y;
+      }
+    }
+
+    let coreRadius = 240;
+    for (const n of connected) {
+      const d = Math.hypot(n.x, n.y) + n.r;
+      if (d > coreRadius) coreRadius = d;
+    }
+    const haloInner = coreRadius + 78;
+    const haloSpan = Math.max(120, Math.sqrt(isolated.length) * 14);
+
+    isolated.sort(
+      (a, b) =>
+        (SECTION_META[a.section]?.order ?? 9) - (SECTION_META[b.section]?.order ?? 9) ||
+        a.id.localeCompare(b.id),
+    );
+
+    const goldenAngle = Math.PI * (3 - Math.sqrt(5));
+    for (let i = 0; i < isolated.length; i += 1) {
+      const node = isolated[i];
+      const frac = isolated.length > 1 ? i / (isolated.length - 1) : 0;
+      const angle = frac * Math.PI * 2 + (rand() - 0.5) * 0.09 + (i % 3) * 0.02;
+      const radialWave = (Math.sin(i * goldenAngle) * 0.5 + 0.5) * haloSpan;
+      const r = haloInner + radialWave;
+      node.x = Math.cos(angle) * r;
+      node.y = Math.sin(angle) * r;
+      node.homeX = node.x;
+      node.homeY = node.y;
+    }
+
+    return {
+      nodes: nodes.map((n) => ({
+        id: n.id,
+        url: n.url,
+        title: n.title,
+        section: n.section,
+        date: n.date,
+        isMomentEntry: n.isMomentEntry,
+        inDegree: n.inDegree,
+        outDegree: n.outDegree,
+        degree: n.degree,
+        r: n.r,
+        baseX: n.x,
+        baseY: n.y,
+        phase: n.phase,
+      })),
+      edges: edges.map((e) => ({
+        source: e.source,
+        target: e.target,
+        quotes: e.quotes,
+        bidirectional: e.bidirectional,
+      })),
+    };
+  }
+
+  function instantiateLayout(baseLayout) {
+    const nodes = baseLayout.nodes.map((n) => ({
+      id: n.id,
+      url: n.url,
+      title: n.title,
+      section: n.section,
+      date: n.date,
+      isMomentEntry: n.isMomentEntry,
+      inDegree: n.inDegree,
+      outDegree: n.outDegree,
+      degree: n.degree,
+      r: n.r,
+      x: n.baseX,
+      y: n.baseY,
+      vx: 0,
+      vy: 0,
+      homeX: n.baseX,
+      homeY: n.baseY,
+      phase: n.phase,
+    }));
+
+    const nodeMap = new Map(nodes.map((n) => [n.id, n]));
+    const adjacency = new Map(nodes.map((n) => [n.id, new Set()]));
+    const edges = [];
+
+    for (const e of baseLayout.edges) {
+      const sourceNode = nodeMap.get(e.source);
+      const targetNode = nodeMap.get(e.target);
+      if (!sourceNode || !targetNode) continue;
+      adjacency.get(sourceNode.id).add(targetNode.id);
+      adjacency.get(targetNode.id).add(sourceNode.id);
+      edges.push({ ...e, sourceNode, targetNode });
+    }
+
+    return { nodes, edges, nodeMap, adjacency };
+  }
+
+  function warm(dataUrl = '/graph-data.json', fallbackUrl = '/graph/index.json') {
+    const key = `${dataUrl}\0${fallbackUrl}`;
+    if (!layoutCache.has(key)) {
+      const promise = loadGraphPayload(dataUrl, fallbackUrl)
+        .then((payload) => computeBaseLayout(payload.nodes || [], payload.edges || []))
+        .catch((error) => {
+          layoutCache.delete(key);
+          throw error;
+        });
+      layoutCache.set(key, promise);
+    }
+    return layoutCache.get(key);
+  }
+
+  // ---- On-demand article HTML preview loader & sanitizer ----
   function sanitizePreviewFragment(root, baseUrl) {
     const clone = root.cloneNode(true);
     const removeSelectors = [
@@ -614,8 +839,7 @@
 
     for (const el of clone.querySelectorAll('*')) {
       for (const attr of Array.from(el.attributes)) {
-        const name = attr.name.toLowerCase();
-        if (name.startsWith('on')) {
+        if (attr.name.toLowerCase().startsWith('on')) {
           el.removeAttribute(attr.name);
         }
       }
@@ -699,1741 +923,1595 @@
     return html;
   }
 
-  // Application state
-  const state = {
-    width: 1,
-    height: 1,
-    dpr: 1,
-    nodes: [],
-    edges: [],
-    nodeMap: new Map(),
-    adjacency: new Map(),
-    activeSections: new Set(Object.keys(SECTION_META)),
-    hideIsolated: false,
-    camera: { x: 0, y: 0, scale: 1 },
-    cameraAnim: null,
-    hoveredNode: null,
-    hoveredEdge: null,
-    pinnedNode: null,
-    pinnedEdge: null,
-    previewNode: null,
-    previewAnchor: null,
-    originNodeId: null,
-    originPulseStart: 0,
-    returnUrl: '/',
-    exiting: false,
-    exitAnim: null,
-    dragNode: null,
-    panStart: null,
-    pointerDownPos: null,
-    didDrag: false,
-    articlePopoverHover: false,
-    articleShowTimer: null,
-    articleHideTimer: null,
-    quotePopoverHover: false,
-    quoteHideTimer: null,
-    intro: null,
-    simAlpha: 0,
-    activeTouches: new Map(),
-    pinchStartDist: 0,
-    pinchStartScale: 1,
-    pinchStartMid: null,
-    pinchStartCam: null,
-    lastPointer: { x: 0, y: 0 },
-    gestureActive: false,
-    gestureLastScale: 1,
-  };
+  function mount(stage, options = {}) {
+    const mode = options.mode === 'overlay' ? 'overlay' : 'standalone';
+    const originPath = options.originPath ? normalizePath(options.originPath) : null;
+    const onExitRequest = typeof options.onExitRequest === 'function' ? options.onExitRequest : null;
+    const dataUrl = options.dataUrl || stage.dataset.graphUrl || '/graph-data.json';
+    const fallbackUrl = options.fallbackUrl || stage.dataset.fallbackUrl || '/graph/index.json';
 
-  function nodeRadius(node) {
-    if (node.degree === 0) return 3.6;
-    return Math.min(14.5, 4.8 + Math.sqrt(node.degree) * 2.05);
-  }
+    const canvas = stage.querySelector('.graph-canvas');
+    const exitBtn = stage.querySelector('.graph-exit');
+    const legendEl = stage.querySelector('.graph-legend');
+    const toggleIsolatedBtn = stage.querySelector('#graph-toggle-isolated, [data-graph-role="toggle-isolated"]');
+    const resetViewBtn = stage.querySelector('#graph-reset-view, [data-graph-role="reset-view"]');
 
-  function isNodeVisible(node) {
-    if (!state.activeSections.has(node.section)) return false;
-    if (state.hideIsolated && node.degree === 0) return false;
-    return true;
-  }
+    const articlePopoverEl = stage.querySelector('.graph-article-popover');
+    const articleBadgeEl = stage.querySelector('.graph-badge');
+    const articleDateEl = stage.querySelector('.graph-article-popover__date');
+    const articleStatsEl = stage.querySelector('.graph-article-popover__stats');
+    const articleTitleEl = stage.querySelector('.graph-article-popover__title');
+    const articleBodyEl = stage.querySelector('.graph-article-popover__body');
+    const articleLinkEl = stage.querySelector('.graph-article-popover__open');
+    const articleCloseBtn = stage.querySelector('.graph-article-popover__close');
 
-  function isEdgeVisible(edge) {
-    return isNodeVisible(edge.sourceNode) && isNodeVisible(edge.targetNode);
-  }
+    const quotePopoverEl = stage.querySelector('.graph-quote-popover');
+    const quoteSourceEl = stage.querySelector('.graph-quote-popover__source');
+    const quoteTargetEl = stage.querySelector('.graph-quote-popover__target');
+    const quoteListEl = stage.querySelector('.graph-quote-popover__list');
+    const quoteCloseBtn = stage.querySelector('.graph-quote-popover__close');
 
-  function worldToScreen(wx, wy) {
-    return {
-      x: wx * state.camera.scale + state.width * 0.5 + state.camera.x,
-      y: wy * state.camera.scale + state.height * 0.5 + state.camera.y,
-    };
-  }
-
-  function screenToWorld(sx, sy) {
-    return {
-      x: (sx - state.width * 0.5 - state.camera.x) / state.camera.scale,
-      y: (sy - state.height * 0.5 - state.camera.y) / state.camera.scale,
-    };
-  }
-
-  function computeLayout(rawNodes, rawEdges) {
-    const rand = seededRandom(20260829);
-    const nodes = rawNodes.map((n) => ({
-      ...n,
-      r: nodeRadius(n),
-      x: 0,
-      y: 0,
-      vx: 0,
-      vy: 0,
-      homeX: 0,
-      homeY: 0,
-      phase: rand() * Math.PI * 2,
-    }));
-
-    const nodeMap = new Map(nodes.map((n) => [n.id, n]));
-    const adjacency = new Map(nodes.map((n) => [n.id, new Set()]));
-    const edges = [];
-
-    for (const e of rawEdges) {
-      const sourceNode = nodeMap.get(e.source);
-      const targetNode = nodeMap.get(e.target);
-      if (!sourceNode || !targetNode) continue;
-      adjacency.get(sourceNode.id).add(targetNode.id);
-      adjacency.get(targetNode.id).add(sourceNode.id);
-      edges.push({ ...e, sourceNode, targetNode });
+    const ctx = canvas ? canvas.getContext('2d') : null;
+    if (!canvas || !ctx) {
+      return {
+        ready: Promise.resolve(),
+        playExit: () => Promise.resolve(),
+        destroy: () => {},
+        resize: () => {},
+      };
     }
 
-    const connected = nodes.filter((n) => n.degree > 0);
-    const isolated = nodes.filter((n) => n.degree === 0);
+    const ac = new AbortController();
+    const { signal } = ac;
+    let destroyed = false;
+    let rafId = 0;
+    let activePreviewReqId = 0;
+    let exitTimerId = 0;
+    let diveTimerId = 0;
+    let resolveExitWait = null;
 
-    const sectionAngles = {
-      summary: -Math.PI * 0.5,
-      posts: Math.PI * 0.15,
-      excerpt: Math.PI * 0.85,
-      moments: -Math.PI * 0.1,
-      about: -Math.PI * 0.85,
-      other: Math.PI * 0.55,
+    const state = {
+      width: 1,
+      height: 1,
+      dpr: 1,
+      nodes: [],
+      edges: [],
+      nodeMap: new Map(),
+      adjacency: new Map(),
+      activeSections: new Set(Object.keys(SECTION_META)),
+      hideIsolated: false,
+      camera: { x: 0, y: 0, scale: 1 },
+      cameraAnim: null,
+      revealAnim: null,
+      hoveredNode: null,
+      hoveredEdge: null,
+      pinnedNode: null,
+      pinnedEdge: null,
+      previewNode: null,
+      previewAnchor: null,
+      originNodeId: null,
+      originPulseStart: 0,
+      returnUrl: options.returnUrl || resolveReturnUrl(),
+      exiting: false,
+      dragNode: null,
+      panStart: null,
+      pointerDownPos: null,
+      didDrag: false,
+      articlePopoverHover: false,
+      articleShowTimer: null,
+      articleHideTimer: null,
+      quotePopoverHover: false,
+      quoteHideTimer: null,
+      simAlpha: 0,
+      activeTouches: new Map(),
+      pinchStartDist: 0,
+      pinchStartScale: 1,
+      pinchStartMid: null,
+      pinchStartCam: null,
+      lastPointer: { x: 0, y: 0 },
+      gestureActive: false,
+      gestureLastScale: 1,
+      loaded: false,
     };
 
-    for (let i = 0; i < connected.length; i += 1) {
-      const node = connected[i];
-      const baseAngle = sectionAngles[node.section] ?? 0;
-      const spread = (rand() - 0.5) * 2.1;
-      const dist = node.degree >= 8 ? 35 + rand() * 55 : 80 + rand() * 190;
-      node.x = Math.cos(baseAngle + spread) * dist;
-      node.y = Math.sin(baseAngle + spread) * dist;
-    }
-
-    const ticks = 210;
-    for (let t = 0; t < ticks; t += 1) {
-      const alpha = 1 - t / ticks;
-      stepConnectedForces(connected, edges, alpha * 0.85 + 0.08);
-    }
-
-    if (connected.length > 0) {
-      let cx = 0;
-      let cy = 0;
-      for (const n of connected) {
-        cx += n.x;
-        cy += n.y;
-      }
-      cx /= connected.length;
-      cy /= connected.length;
-      for (const n of connected) {
-        n.x -= cx;
-        n.y -= cy;
-        n.vx = 0;
-        n.vy = 0;
-      }
-    }
-
-    let coreRadius = 240;
-    for (const n of connected) {
-      const d = Math.hypot(n.x, n.y) + n.r;
-      if (d > coreRadius) coreRadius = d;
-    }
-    const haloInner = coreRadius + 78;
-    const haloSpan = Math.max(120, Math.sqrt(isolated.length) * 14);
-
-    isolated.sort(
-      (a, b) =>
-        (SECTION_META[a.section]?.order ?? 9) - (SECTION_META[b.section]?.order ?? 9) ||
-        a.id.localeCompare(b.id),
-    );
-
-    const goldenAngle = Math.PI * (3 - Math.sqrt(5));
-    for (let i = 0; i < isolated.length; i += 1) {
-      const node = isolated[i];
-      const frac = isolated.length > 1 ? i / (isolated.length - 1) : 0;
-      const angle = frac * Math.PI * 2 + (rand() - 0.5) * 0.09 + (i % 3) * 0.02;
-      const radialWave = (Math.sin(i * goldenAngle) * 0.5 + 0.5) * haloSpan;
-      const r = haloInner + radialWave;
-      node.x = Math.cos(angle) * r;
-      node.y = Math.sin(angle) * r;
-      node.homeX = node.x;
-      node.homeY = node.y;
-    }
-
-    return { nodes, edges, nodeMap, adjacency };
-  }
-
-  function stepConnectedForces(connected, edges, alpha) {
-    const count = connected.length;
-    for (let i = 0; i < count; i += 1) {
-      const a = connected[i];
-      for (let j = i + 1; j < count; j += 1) {
-        const b = connected[j];
-        let dx = b.x - a.x;
-        let dy = b.y - a.y;
-        let distSq = dx * dx + dy * dy;
-        if (distSq < 1) {
-          dx = (Math.random() - 0.5) * 2;
-          dy = (Math.random() - 0.5) * 2;
-          distSq = dx * dx + dy * dy;
-        }
-        const dist = Math.sqrt(distSq);
-
-        const repulse = (1550 + (a.r + b.r) * 125) / distSq;
-        const fx = (dx / dist) * repulse * alpha;
-        const fy = (dy / dist) * repulse * alpha;
-
-        if (a !== state.dragNode) {
-          a.vx -= fx;
-          a.vy -= fy;
-        }
-        if (b !== state.dragNode) {
-          b.vx += fx;
-          b.vy += fy;
-        }
-
-        const minDist = a.r + b.r + 20;
-        if (dist < minDist) {
-          const push = ((minDist - dist) / dist) * 0.42;
-          const px = dx * push;
-          const py = dy * push;
-          if (a !== state.dragNode) {
-            a.x -= px;
-            a.y -= py;
-          }
-          if (b !== state.dragNode) {
-            b.x += px;
-            b.y += py;
-          }
-        }
-      }
-    }
-
-    for (const edge of edges) {
-      const a = edge.sourceNode;
-      const b = edge.targetNode;
-      const dx = b.x - a.x;
-      const dy = b.y - a.y;
-      const dist = Math.hypot(dx, dy) || 1;
-      const rest = 88 + (a.r + b.r) * 2.4;
-      const force = ((dist - rest) / dist) * 0.068 * alpha;
-      const fx = dx * force;
-      const fy = dy * force;
-      if (a !== state.dragNode) {
-        a.vx += fx;
-        a.vy += fy;
-      }
-      if (b !== state.dragNode) {
-        b.vx -= fx;
-        b.vy -= fy;
-      }
-    }
-
-    for (const n of connected) {
-      if (n === state.dragNode) {
-        n.vx = 0;
-        n.vy = 0;
-        continue;
-      }
-      const pull = n.degree >= 6 ? 0.022 : 0.011;
-      n.vx -= n.x * pull * alpha;
-      n.vy -= n.y * pull * alpha;
-      n.vx *= 0.82;
-      n.vy *= 0.82;
-      n.x += n.vx;
-      n.y += n.vy;
-    }
-  }
-
-  function computeFitCamera(nodesToFit) {
-    const list = nodesToFit.length > 0 ? nodesToFit : state.nodes;
-    if (list.length === 0) return { x: 0, y: 0, scale: 1 };
-
-    let minX = Infinity;
-    let maxX = -Infinity;
-    let minY = Infinity;
-    let maxY = -Infinity;
-    for (const n of list) {
-      if (n.x - n.r < minX) minX = n.x - n.r;
-      if (n.x + n.r > maxX) maxX = n.x + n.r;
-      if (n.y - n.r < minY) minY = n.y - n.r;
-      if (n.y + n.r > maxY) maxY = n.y + n.r;
-    }
-
-    const spanX = Math.max(120, maxX - minX);
-    const spanY = Math.max(120, maxY - minY);
-    const padX = Math.max(70, state.width * 0.08);
-    const padY = Math.max(76, state.height * 0.1);
-    const scale = Math.min(
-      1.35,
-      Math.max(0.28, Math.min((state.width - padX * 2) / spanX, (state.height - padY * 2) / spanY)),
-    );
-    const midX = (minX + maxX) * 0.5;
-    const midY = (minY + maxY) * 0.5;
-    return {
-      x: -midX * scale,
-      y: -midY * scale - 8,
-      scale,
-    };
-  }
-
-  function animateCameraTo(target, duration = 420) {
-    if (reducedMotionMedia.matches || duration <= 0) {
-      state.camera = { ...target };
-      state.cameraAnim = null;
-      return;
-    }
-    state.cameraAnim = {
-      start: performance.now(),
-      duration,
-      from: { ...state.camera },
-      to: { ...target },
-    };
-  }
-
-  function computeEdgeGeometry(edge) {
-    const s = worldToScreen(edge.sourceNode.x, edge.sourceNode.y);
-    const t = worldToScreen(edge.targetNode.x, edge.targetNode.y);
-    const dx = t.x - s.x;
-    const dy = t.y - s.y;
-    const dist = Math.hypot(dx, dy);
-    if (dist < 1) return null;
-
-    const ux = dx / dist;
-    const uy = dy / dist;
-    const nx = -uy;
-    const ny = ux;
-
-    const curvature = edge.bidirectional ? Math.min(54, dist * 0.22) : Math.min(34, dist * 0.13);
-    const cx = (s.x + t.x) * 0.5 + nx * curvature;
-    const cy = (s.y + t.y) * 0.5 + ny * curvature;
-
-    const rStart = edge.sourceNode.r * state.camera.scale + 2.5;
-    const rEnd = edge.targetNode.r * state.camera.scale + 4.5;
-
-    const startDirX = cx - s.x;
-    const startDirY = cy - s.y;
-    const startLen = Math.hypot(startDirX, startDirY) || 1;
-    const x0 = s.x + (startDirX / startLen) * rStart;
-    const y0 = s.y + (startDirY / startLen) * rStart;
-
-    const endDirX = t.x - cx;
-    const endDirY = t.y - cy;
-    const endLen = Math.hypot(endDirX, endDirY) || 1;
-    const x2 = t.x - (endDirX / endLen) * rEnd;
-    const y2 = t.y - (endDirY / endLen) * rEnd;
-
-    const angle = Math.atan2(endDirY, endDirX);
-    return { x0, y0, cx, cy, x2, y2, angle };
-  }
-
-  function pointToQuadraticDistance(px, py, geom) {
-    let bestSq = Infinity;
-    const steps = 16;
-    for (let i = 0; i <= steps; i += 1) {
-      const t = i / steps;
-      const omt = 1 - t;
-      const bx = omt * omt * geom.x0 + 2 * omt * t * geom.cx + t * t * geom.x2;
-      const by = omt * omt * geom.y0 + 2 * omt * t * geom.cy + t * t * geom.y2;
-      const dSq = (px - bx) * (px - bx) + (py - by) * (py - by);
-      if (dSq < bestSq) bestSq = dSq;
-    }
-    return Math.sqrt(bestSq);
-  }
-
-  function findNodeAt(sx, sy, hitPadding = 5) {
-    let best = null;
-    let bestDist = Infinity;
-    for (const node of state.nodes) {
-      if (!isNodeVisible(node)) continue;
-      const pos = worldToScreen(node.x, node.y);
-      const r = Math.max(7, node.r * state.camera.scale + hitPadding);
-      const d = Math.hypot(sx - pos.x, sy - pos.y);
-      if (d <= r && d < bestDist) {
-        best = node;
-        bestDist = d;
-      }
-    }
-    return best;
-  }
-
-  function findEdgeAt(sx, sy, threshold = 11) {
-    let best = null;
-    let bestDist = threshold;
-    for (const edge of state.edges) {
-      if (!isEdgeVisible(edge)) continue;
-      const geom = computeEdgeGeometry(edge);
-      if (!geom) continue;
-      const d = pointToQuadraticDistance(sx, sy, geom);
-      if (d < bestDist) {
-        bestDist = d;
-        best = { edge, geom };
-      }
-    }
-    return best;
-  }
-
-  function buildLegend() {
-    const counts = new Map();
-    for (const node of state.nodes) {
-      counts.set(node.section, (counts.get(node.section) || 0) + 1);
-    }
-
-    const sections = Object.keys(SECTION_META)
-      .filter((key) => (counts.get(key) || 0) > 0)
-      .sort((a, b) => SECTION_META[a].order - SECTION_META[b].order);
-
-    legendEl.innerHTML = '';
-    for (const section of sections) {
-      const btn = document.createElement('button');
-      btn.type = 'button';
-      btn.className = 'graph-legend__item';
-      btn.dataset.section = section;
-      btn.setAttribute('aria-pressed', 'true');
-
-      const dot = document.createElement('span');
-      dot.className = 'graph-legend__dot';
-      dot.style.backgroundColor = sectionColor(section);
-
-      const label = document.createElement('span');
-      label.textContent = sectionLabel(section);
-
-      btn.appendChild(dot);
-      btn.appendChild(label);
-      btn.addEventListener('click', () => {
-        const active = state.activeSections.has(section);
-        if (active && state.activeSections.size === 1) {
-          for (const key of sections) state.activeSections.add(key);
-        } else if (active) {
-          state.activeSections.delete(section);
-        } else {
-          state.activeSections.add(section);
-        }
-        syncLegendVisuals();
-        if (state.pinnedNode && !isNodeVisible(state.pinnedNode)) {
-          hideArticlePopover(true);
-        }
-        if (state.pinnedEdge && !isEdgeVisible(state.pinnedEdge)) {
-          hideQuotePopover(true);
-        }
-      });
-
-      legendEl.appendChild(btn);
-    }
-  }
-
-  function syncLegendVisuals() {
-    for (const btn of legendEl.querySelectorAll('.graph-legend__item')) {
-      const sec = btn.dataset.section;
-      const pressed = state.activeSections.has(sec);
-      btn.setAttribute('aria-pressed', pressed ? 'true' : 'false');
-      const dot = btn.querySelector('.graph-legend__dot');
-      if (dot) dot.style.backgroundColor = sectionColor(sec);
-    }
-    if (state.hoveredNode || state.pinnedNode) {
-      const activeNode = state.pinnedNode || state.hoveredNode;
-      articleBadgeEl.style.backgroundColor = sectionColor(activeNode.section);
-    }
-  }
-
-  // ---- Node Hover / Tap Article Preview Popover ----
-  function positionFloatingCard(el, anchorX, anchorY, gap = 22) {
-    if (mobileMedia.matches) return;
-    const margin = 16;
-    const topSafe = 66;
-    const bottomSafe = 58;
-    const rect = el.getBoundingClientRect();
-    const rightSpace = state.width - margin - (anchorX + gap);
-    const leftSpace = anchorX - gap - margin;
-
-    let left;
-    let top = anchorY - rect.height * 0.35;
-
-    if (rightSpace >= rect.width) {
-      left = anchorX + gap;
-    } else if (leftSpace >= rect.width) {
-      left = anchorX - gap - rect.width;
-    } else if (rightSpace >= leftSpace) {
-      left = Math.min(state.width - rect.width - margin, anchorX + gap);
-      top = anchorY + gap;
-      if (top + rect.height > state.height - bottomSafe) {
-        top = Math.max(topSafe, anchorY - gap - rect.height);
-      }
-    } else {
-      left = Math.max(margin, anchorX - gap - rect.width);
-      top = anchorY + gap;
-      if (top + rect.height > state.height - bottomSafe) {
-        top = Math.max(topSafe, anchorY - gap - rect.height);
-      }
-    }
-
-    left = Math.max(margin, Math.min(state.width - rect.width - margin, left));
-    top = Math.max(topSafe, Math.min(state.height - rect.height - bottomSafe, top));
-
-    el.style.left = `${Math.round(left)}px`;
-    el.style.top = `${Math.round(top)}px`;
-  }
-
-  // ---- Safe Hover Corridor (2D triangle from node anchor to popover facing edge) ----
-  function pointInTriangle(px, py, ax, ay, bx, by, cx, cy) {
-    const d1 = (px - bx) * (ay - by) - (ax - bx) * (py - by);
-    const d2 = (px - cx) * (by - cy) - (bx - cx) * (py - cy);
-    const d3 = (px - ax) * (cy - ay) - (cx - ax) * (py - ay);
-    const hasNeg = d1 < 0 || d2 < 0 || d3 < 0;
-    const hasPos = d1 > 0 || d2 > 0 || d3 > 0;
-    return !(hasNeg && hasPos);
-  }
-
-  function isInArticleCorridor(px, py) {
-    if (articlePopoverEl.hidden || state.pinnedNode || !state.previewAnchor) return false;
-    const stageRect = stage.getBoundingClientRect();
-    const popRect = articlePopoverEl.getBoundingClientRect();
-    const left = popRect.left - stageRect.left;
-    const right = popRect.right - stageRect.left;
-    const top = popRect.top - stageRect.top;
-    const bottom = popRect.bottom - stageRect.top;
-    const pad = 12;
-
-    // Directly inside buffered popover rect
-    if (px >= left - 4 && px <= right + 4 && py >= top - 4 && py <= bottom + 4) {
+    function isNodeVisible(node) {
+      if (!state.activeSections.has(node.section)) return false;
+      if (state.hideIsolated && node.degree === 0) return false;
       return true;
     }
 
-    const ax = state.previewAnchor.x;
-    const ay = state.previewAnchor.y;
-
-    // Check facing vertical edge (handles side-by-side traversal)
-    if (left >= ax - 4 && pointInTriangle(px, py, ax - pad, ay, left + 4, top - pad, left + 4, bottom + pad)) {
-      return true;
-    }
-    if (right <= ax + 4 && pointInTriangle(px, py, ax + pad, ay, right - 4, top - pad, right - 4, bottom + pad)) {
-      return true;
-    }
-    // Check facing horizontal edge (handles diagonal traversal into top/bottom of popover)
-    if (top >= ay - 4 && pointInTriangle(px, py, ax, ay - pad, left - pad, top + 4, right + pad, top + 4)) {
-      return true;
-    }
-    if (bottom <= ay + 4 && pointInTriangle(px, py, ax, ay + pad, left - pad, bottom - 4, right + pad, bottom - 4)) {
-      return true;
-    }
-    return false;
-  }
-
-  function articleGapForNode(node) {
-    return Math.max(10, Math.round(node.r * state.camera.scale) + 8);
-  }
-
-  function showArticlePopover(node, anchorX, anchorY, pinned = false) {
-    if (state.articleHideTimer) {
-      clearTimeout(state.articleHideTimer);
-      state.articleHideTimer = null;
-    }
-    hideQuotePopover(true);
-
-    state.previewNode = node;
-    state.previewAnchor = { x: anchorX, y: anchorY };
-
-    if (pinned) {
-      state.pinnedNode = node;
-      articlePopoverEl.classList.add('is-pinned');
-    } else {
-      articlePopoverEl.classList.remove('is-pinned');
+    function isEdgeVisible(edge) {
+      return isNodeVisible(edge.sourceNode) && isNodeVisible(edge.targetNode);
     }
 
-    articleBadgeEl.textContent = node.isMomentEntry ? '此刻 · 单条' : sectionLabel(node.section);
-    articleBadgeEl.style.backgroundColor = sectionColor(node.section);
-    articleDateEl.textContent = node.date || '';
-    articleStatsEl.textContent =
-      node.degree === 0 ? '' : `出链 ${node.outDegree} · 入链 ${node.inDegree}`;
-    articleTitleEl.textContent = node.title;
-    articleLinkEl.href = node.url;
-    articleBodyEl.scrollTop = 0;
-
-    const cached = articlePreviewCache.get(node.id);
-    if (cached !== undefined) {
-      articleBodyEl.innerHTML =
-        cached || '<p class="graph-article-popover__empty">暂无可预览的正文内容。</p>';
-    } else {
-      articleBodyEl.innerHTML = '<p class="graph-article-popover__loading">正在加载原文…</p>';
+    function worldToScreen(wx, wy) {
+      return {
+        x: wx * state.camera.scale + state.width * 0.5 + state.camera.x,
+        y: wy * state.camera.scale + state.height * 0.5 + state.camera.y,
+      };
     }
 
-    const gap = articleGapForNode(node);
-    articlePopoverEl.hidden = false;
-    positionFloatingCard(articlePopoverEl, anchorX, anchorY, gap);
-
-    if (cached === undefined) {
-      const reqId = ++activePreviewReqId;
-      loadArticlePreview(node)
-        .then((html) => {
-          if (reqId !== activePreviewReqId) return;
-          if (articlePopoverEl.hidden) return;
-          articleBodyEl.innerHTML =
-            html || '<p class="graph-article-popover__empty">暂无可预览的正文内容。</p>';
-          positionFloatingCard(articlePopoverEl, anchorX, anchorY, gap);
-        })
-        .catch(() => {
-          if (reqId !== activePreviewReqId) return;
-          if (articlePopoverEl.hidden) return;
-          articleBodyEl.innerHTML =
-            '<p class="graph-article-popover__empty">原文加载失败，单击节点可直接打开。</p>';
-        });
-    }
-  }
-
-  function scheduleShowArticlePopover(node) {
-    if (state.articleShowTimer) clearTimeout(state.articleShowTimer);
-    if (state.articleHideTimer) {
-      clearTimeout(state.articleHideTimer);
-      state.articleHideTimer = null;
+    function screenToWorld(sx, sy) {
+      return {
+        x: (sx - state.width * 0.5 - state.camera.x) / state.camera.scale,
+        y: (sy - state.height * 0.5 - state.camera.y) / state.camera.scale,
+      };
     }
 
-    const pos = worldToScreen(node.x, node.y);
-    const delay = !articlePopoverEl.hidden && !state.pinnedNode ? 80 : 140;
-    state.articleShowTimer = setTimeout(() => {
-      if (state.hoveredNode === node && !state.dragNode && !state.panStart) {
-        showArticlePopover(node, pos.x, pos.y, false);
+    function computeFitCamera(nodesToFit) {
+      const list = nodesToFit && nodesToFit.length > 0 ? nodesToFit : state.nodes;
+      if (list.length === 0) return { x: 0, y: 0, scale: 1 };
+
+      let minX = Infinity;
+      let maxX = -Infinity;
+      let minY = Infinity;
+      let maxY = -Infinity;
+      for (const n of list) {
+        if (n.x - n.r < minX) minX = n.x - n.r;
+        if (n.x + n.r > maxX) maxX = n.x + n.r;
+        if (n.y - n.r < minY) minY = n.y - n.r;
+        if (n.y + n.r > maxY) maxY = n.y + n.r;
       }
-    }, delay);
-  }
 
-  function scheduleHideArticlePopover(delay = 380) {
-    if (state.articleShowTimer) {
-      clearTimeout(state.articleShowTimer);
-      state.articleShowTimer = null;
+      const spanX = Math.max(120, maxX - minX);
+      const spanY = Math.max(120, maxY - minY);
+      const padX = Math.max(70, state.width * 0.08);
+      const padY = Math.max(76, state.height * 0.1);
+      const scale = Math.min(
+        1.35,
+        Math.max(0.28, Math.min((state.width - padX * 2) / spanX, (state.height - padY * 2) / spanY)),
+      );
+      const midX = (minX + maxX) * 0.5;
+      const midY = (minY + maxY) * 0.5;
+      return {
+        x: -midX * scale,
+        y: -midY * scale - 8,
+        scale,
+      };
     }
-    if (state.pinnedNode) return;
-    if (state.articleHideTimer) clearTimeout(state.articleHideTimer);
-    state.articleHideTimer = setTimeout(() => {
-      if (!state.articlePopoverHover && !state.hoveredNode && !state.pinnedNode) {
-        articlePopoverEl.hidden = true;
-        state.previewNode = null;
-        state.previewAnchor = null;
+
+    function computeNodeZoomCamera(node, targetScale) {
+      const scale = Math.min(5.0, Math.max(0.22, targetScale));
+      return {
+        scale,
+        x: -node.x * scale,
+        y: -node.y * scale,
+      };
+    }
+
+    function computeCenterZoomCamera(baseCam, zoomMultiplier) {
+      const scale = Math.min(3.5, Math.max(0.22, baseCam.scale * zoomMultiplier));
+      const ratio = baseCam.scale > 0 ? scale / baseCam.scale : 1;
+      return {
+        scale,
+        x: baseCam.x * ratio,
+        y: baseCam.y * ratio,
+      };
+    }
+
+    function animateCameraTo(target, duration = 420, easing = easeInOutCubic) {
+      if (reducedMotionMedia.matches || duration <= 0) {
+        state.camera = { ...target };
+        state.cameraAnim = null;
+        return;
       }
-    }, delay);
-  }
-
-  function hideArticlePopover(force = false) {
-    if (state.articleShowTimer) {
-      clearTimeout(state.articleShowTimer);
-      state.articleShowTimer = null;
-    }
-    if (state.articleHideTimer) {
-      clearTimeout(state.articleHideTimer);
-      state.articleHideTimer = null;
-    }
-    if (force) {
-      state.pinnedNode = null;
-      articlePopoverEl.classList.remove('is-pinned');
-    }
-    activePreviewReqId += 1;
-    articlePopoverEl.hidden = true;
-    state.previewNode = null;
-    state.previewAnchor = null;
-  }
-
-  // ---- Edge Hover / Tap Citation Quote Popover ----
-  function renderQuoteContent(container, quote) {
-    const p = document.createElement('p');
-    p.className = 'graph-quote-item';
-    const { text, start, end } = quote;
-
-    if (
-      typeof start === 'number' &&
-      typeof end === 'number' &&
-      start >= 0 &&
-      end > start &&
-      end <= text.length
-    ) {
-      if (start > 0) p.appendChild(document.createTextNode(text.slice(0, start)));
-      const mark = document.createElement('mark');
-      mark.textContent = text.slice(start, end);
-      p.appendChild(mark);
-      if (end < text.length) p.appendChild(document.createTextNode(text.slice(end)));
-    } else {
-      p.textContent = text;
+      state.cameraAnim = {
+        start: performance.now(),
+        duration,
+        from: { ...state.camera },
+        to: { ...target },
+        easing,
+      };
     }
 
-    container.appendChild(p);
-  }
+    function computeEdgeGeometry(edge) {
+      const s = worldToScreen(edge.sourceNode.x, edge.sourceNode.y);
+      const t = worldToScreen(edge.targetNode.x, edge.targetNode.y);
+      const dx = t.x - s.x;
+      const dy = t.y - s.y;
+      const dist = Math.hypot(dx, dy);
+      if (dist < 1) return null;
 
-  function showQuotePopover(edge, screenX, screenY, pinned = false) {
-    if (state.quoteHideTimer) {
-      clearTimeout(state.quoteHideTimer);
-      state.quoteHideTimer = null;
-    }
-    hideArticlePopover(true);
+      const ux = dx / dist;
+      const uy = dy / dist;
+      const nx = -uy;
+      const ny = ux;
 
-    if (pinned) {
-      state.pinnedEdge = edge;
-      quotePopoverEl.classList.add('is-pinned');
-    } else {
-      quotePopoverEl.classList.remove('is-pinned');
-    }
+      const curvature = edge.bidirectional ? Math.min(54, dist * 0.22) : Math.min(34, dist * 0.13);
+      const cx = (s.x + t.x) * 0.5 + nx * curvature;
+      const cy = (s.y + t.y) * 0.5 + ny * curvature;
 
-    quoteSourceEl.textContent = edge.sourceNode.title;
-    quoteTargetEl.textContent = edge.targetNode.title;
-    quoteListEl.innerHTML = '';
-    for (const quote of edge.quotes) {
-      renderQuoteContent(quoteListEl, quote);
-    }
+      const rStart = edge.sourceNode.r * state.camera.scale + 2.5;
+      const rEnd = edge.targetNode.r * state.camera.scale + 4.5;
 
-    quotePopoverEl.hidden = false;
-    positionFloatingCard(quotePopoverEl, screenX, screenY, 16);
-  }
+      const startDirX = cx - s.x;
+      const startDirY = cy - s.y;
+      const startLen = Math.hypot(startDirX, startDirY) || 1;
+      const x0 = s.x + (startDirX / startLen) * rStart;
+      const y0 = s.y + (startDirY / startLen) * rStart;
 
-  function scheduleHideQuotePopover() {
-    if (state.pinnedEdge) return;
-    if (state.quoteHideTimer) clearTimeout(state.quoteHideTimer);
-    state.quoteHideTimer = setTimeout(() => {
-      if (!state.quotePopoverHover && !state.hoveredEdge && !state.pinnedEdge) {
-        quotePopoverEl.hidden = true;
-      }
-    }, 260);
-  }
+      const endDirX = t.x - cx;
+      const endDirY = t.y - cy;
+      const endLen = Math.hypot(endDirX, endDirY) || 1;
+      const x2 = t.x - (endDirX / endLen) * rEnd;
+      const y2 = t.y - (endDirY / endLen) * rEnd;
 
-  function hideQuotePopover(force = false) {
-    if (force) {
-      state.pinnedEdge = null;
-      quotePopoverEl.classList.remove('is-pinned');
-    }
-    if (state.quoteHideTimer) {
-      clearTimeout(state.quoteHideTimer);
-      state.quoteHideTimer = null;
-    }
-    quotePopoverEl.hidden = true;
-  }
-
-  function parseHexToRgb(color) {
-    const dark = isDark();
-    if (!color || !color.startsWith('#')) return dark ? [235, 229, 218] : [31, 29, 26];
-    const hex = color.slice(1);
-    return [
-      parseInt(hex.slice(0, 2), 16) || 0,
-      parseInt(hex.slice(2, 4), 16) || 0,
-      parseInt(hex.slice(4, 6), 16) || 0,
-    ];
-  }
-
-  function rgbToHex(r, g, b) {
-    const c = (v) => Math.max(0, Math.min(255, Math.round(v)));
-    return (
-      '#' +
-      c(r).toString(16).padStart(2, '0') +
-      c(g).toString(16).padStart(2, '0') +
-      c(b).toString(16).padStart(2, '0')
-    );
-  }
-
-  function buildReverseGraphParticles() {
-    const cx = state.width * 0.5;
-    const cy = state.height * 0.5;
-    const inkRgb = isDark() ? [235, 229, 218] : [31, 29, 26];
-    const particles = [];
-
-    const pushParticle = (x, y, size, sr, sg, sb) => {
-      const dx = x - cx;
-      const dy = y - cy;
-      const dist = Math.hypot(dx, dy) || 1;
-      const angle = Math.atan2(dy, dx) + (Math.random() - 0.5) * 0.85;
-      const speed = 130 + Math.random() * 340 + Math.min(dist, 360) * 0.38;
-      const swirl = (Math.random() - 0.5) * 140;
-      particles.push({
-        x,
-        y,
-        vx: Math.cos(angle) * speed - Math.sin(angle) * swirl,
-        vy: Math.sin(angle) * speed + Math.cos(angle) * swirl,
-        size,
-        sr,
-        sg,
-        sb,
-        tr: inkRgb[0],
-        tg: inkRgb[1],
-        tb: inkRgb[2],
-      });
-    };
-
-    for (const node of state.nodes) {
-      if (!isNodeVisible(node)) continue;
-      const pos = worldToScreen(node.x, node.y);
-      if (pos.x < -30 || pos.x > state.width + 30 || pos.y < -30 || pos.y > state.height + 30) {
-        continue;
-      }
-      const r = Math.max(2.6, node.r * state.camera.scale);
-      const count = Math.max(2, Math.min(18, Math.round(r * 1.45)));
-      const [sr, sg, sb] = parseHexToRgb(sectionColor(node.section));
-      for (let i = 0; i < count; i += 1) {
-        const a = Math.random() * Math.PI * 2;
-        const rr = Math.sqrt(Math.random()) * r;
-        pushParticle(
-          pos.x + Math.cos(a) * rr,
-          pos.y + Math.sin(a) * rr,
-          1.8 + Math.random() * 1.5,
-          sr,
-          sg,
-          sb,
-        );
-      }
+      const angle = Math.atan2(endDirY, endDirX);
+      return { x0, y0, cx, cy, x2, y2, angle };
     }
 
-    for (const edge of state.edges) {
-      if (!isEdgeVisible(edge)) continue;
-      const geom = computeEdgeGeometry(edge);
-      if (!geom) continue;
-      const steps = 6;
-      for (let i = 1; i < steps; i += 1) {
+    function pointToQuadraticDistance(px, py, geom) {
+      let bestSq = Infinity;
+      const steps = 16;
+      for (let i = 0; i <= steps; i += 1) {
         const t = i / steps;
         const omt = 1 - t;
-        const x = omt * omt * geom.x0 + 2 * omt * t * geom.cx + t * t * geom.x2;
-        const y = omt * omt * geom.y0 + 2 * omt * t * geom.cy + t * t * geom.y2;
-        if (x < -20 || x > state.width + 20 || y < -20 || y > state.height + 20) continue;
-        pushParticle(x, y, 1.4 + Math.random() * 0.9, inkRgb[0], inkRgb[1], inkRgb[2]);
+        const bx = omt * omt * geom.x0 + 2 * omt * t * geom.cx + t * t * geom.x2;
+        const by = omt * omt * geom.y0 + 2 * omt * t * geom.cy + t * t * geom.y2;
+        const dSq = (px - bx) * (px - bx) + (py - by) * (py - by);
+        if (dSq < bestSq) bestSq = dSq;
       }
+      return Math.sqrt(bestSq);
     }
 
-    // Cap at ~1400 particles so reverse burst stays silky smooth.
-    if (particles.length > 1400) {
-      const capped = [];
-      const stride = particles.length / 1400;
-      for (let i = 0; i < 1400; i += 1) {
-        capped.push(particles[Math.floor(i * stride)]);
-      }
-      return capped;
-    }
-    return particles;
-  }
-
-  function exitGraph() {
-    if (state.exiting) return;
-    state.exiting = true;
-    hideArticlePopover(true);
-    hideQuotePopover(true);
-
-    const target = state.returnUrl || '/';
-    if (isTouchLike() || reducedMotionMedia.matches) {
-      window.location.href = target;
-      return;
-    }
-
-    // Warm return page HTML into cache while the graph shatters.
-    try {
-      fetch(target, { credentials: 'same-origin' }).catch(() => {});
-    } catch {
-      // Ignore prefetch errors.
-    }
-
-    // Hide chrome smoothly, keeping ONLY the top-left logo visible.
-    const toolbar = document.querySelector('.graph-toolbar');
-    if (exitBtn) {
-      exitBtn.style.transition = 'opacity 140ms ease';
-      exitBtn.style.opacity = '0';
-      exitBtn.style.pointerEvents = 'none';
-    }
-    if (toolbar) {
-      toolbar.style.transition = 'opacity 140ms ease';
-      toolbar.style.opacity = '0';
-      toolbar.style.pointerEvents = 'none';
-    }
-
-    const particles = buildReverseGraphParticles();
-    const now = performance.now();
-    state.exitAnim = {
-      start: now,
-      prev: now,
-      duration: REVERSE_BURST_MS,
-      particles,
-      target,
-      navigated: false,
-    };
-  }
-
-  function setupIntro(snapshot) {
-    if (isTouchLike() || reducedMotionMedia.matches) {
-      state.intro = null;
-      if (snapshot?.fromPath && state.nodeMap.has(snapshot.fromPath)) {
-        state.originNodeId = snapshot.fromPath;
-        state.originPulseStart = performance.now();
-      }
-      return;
-    }
-
-    const now = performance.now();
-    const rand = seededRandom(7731);
-
-    if (snapshot && Array.isArray(snapshot.particles) && snapshot.particles.length > 0) {
-      if (snapshot.fromPath && state.nodeMap.has(snapshot.fromPath)) {
-        state.originNodeId = snapshot.fromPath;
-        state.originPulseStart = now + COALESCE_DURATION_MS * 0.8;
-      }
-
-      const rawParticles = snapshot.particles;
-      const nodeStarts = new Map();
-      const extras = [];
-
-      for (let i = 0; i < state.nodes.length; i += 1) {
-        const node = state.nodes[i];
-        const sample = rawParticles[i % rawParticles.length];
-        const sx = sample[0] * state.width + (i >= rawParticles.length ? (rand() - 0.5) * 40 : 0);
-        const sy = sample[1] * state.height + (i >= rawParticles.length ? (rand() - 0.5) * 40 : 0);
-        nodeStarts.set(node.id, {
-          sx,
-          sy,
-          sr: sample[2] || 2.2,
-          delay: rand() * 0.14,
-        });
-      }
-
-      for (let i = state.nodes.length; i < rawParticles.length; i += 1) {
-        const sample = rawParticles[i];
-        extras.push({
-          sx: sample[0] * state.width,
-          sy: sample[1] * state.height,
-          tx: state.width * 0.5 + (rand() - 0.5) * state.width * 0.45,
-          ty: state.height * 0.5 + (rand() - 0.5) * state.height * 0.45,
-          r: sample[2] || 1.8,
-          color: sample[3] || sectionColor('posts'),
-        });
-      }
-
-      state.intro = {
-        kind: 'coalesce',
-        start: now,
-        duration: COALESCE_DURATION_MS,
-        nodeStarts,
-        extras,
-      };
-      return;
-    }
-
-    const nodeStarts = new Map();
-    const cx = state.width * 0.5;
-    const cy = state.height * 0.5;
-    for (const node of state.nodes) {
-      const a = rand() * Math.PI * 2;
-      const d = rand() * 26;
-      nodeStarts.set(node.id, {
-        sx: cx + Math.cos(a) * d,
-        sy: cy + Math.sin(a) * d,
-        sr: 1.5,
-        delay: rand() * 0.16,
-      });
-    }
-
-    state.intro = {
-      kind: 'bloom',
-      start: now,
-      duration: DIRECT_BLOOM_MS,
-      nodeStarts,
-      extras: [],
-    };
-  }
-
-  function resize() {
-    const rect = stage.getBoundingClientRect();
-    state.width = Math.max(1, Math.round(rect.width));
-    state.height = Math.max(1, Math.round(rect.height));
-    state.dpr = Math.min(window.devicePixelRatio || 1, 2);
-    canvas.width = Math.round(state.width * state.dpr);
-    canvas.height = Math.round(state.height * state.dpr);
-  }
-
-  function drawArrowhead(tipX, tipY, angle, size, fillStyle) {
-    ctx.save();
-    ctx.translate(tipX, tipY);
-    ctx.rotate(angle);
-    ctx.beginPath();
-    ctx.moveTo(0, 0);
-    ctx.lineTo(-size, -size * 0.46);
-    ctx.lineTo(-size * 0.78, 0);
-    ctx.lineTo(-size, size * 0.46);
-    ctx.closePath();
-    ctx.fillStyle = fillStyle;
-    ctx.fill();
-    ctx.restore();
-  }
-
-  function render(now) {
-    if (state.cameraAnim) {
-      const t = Math.min(1, (now - state.cameraAnim.start) / state.cameraAnim.duration);
-      const e = easeInOutCubic(t);
-      state.camera.x = state.cameraAnim.from.x + (state.cameraAnim.to.x - state.cameraAnim.from.x) * e;
-      state.camera.y = state.cameraAnim.from.y + (state.cameraAnim.to.y - state.cameraAnim.from.y) * e;
-      state.camera.scale =
-        state.cameraAnim.from.scale + (state.cameraAnim.to.scale - state.cameraAnim.from.scale) * e;
-      if (t >= 1) state.cameraAnim = null;
-    }
-
-    if (state.simAlpha > 0.005) {
-      const connected = state.nodes.filter((n) => n.degree > 0);
-      stepConnectedForces(connected, state.edges, state.simAlpha);
-      state.simAlpha *= state.dragNode ? 0.94 : 0.88;
-    }
-
-    if (!reducedMotionMedia.matches) {
-      const timeSec = now * 0.00045;
-      for (const n of state.nodes) {
-        if (n.degree === 0 && n !== state.dragNode) {
-          n.x = n.homeX + Math.cos(timeSec + n.phase) * 2.6;
-          n.y = n.homeY + Math.sin(timeSec * 0.85 + n.phase) * 2.6;
+    function findNodeAt(sx, sy, hitPadding = 5) {
+      let best = null;
+      let bestDist = Infinity;
+      for (const node of state.nodes) {
+        if (!isNodeVisible(node)) continue;
+        const pos = worldToScreen(node.x, node.y);
+        const r = Math.max(7, node.r * state.camera.scale + hitPadding);
+        const d = Math.hypot(sx - pos.x, sy - pos.y);
+        if (d <= r && d < bestDist) {
+          best = node;
+          bestDist = d;
         }
       }
+      return best;
     }
 
-    const tokens = themeTokens();
-    ctx.save();
-    ctx.scale(state.dpr, state.dpr);
-    ctx.clearRect(0, 0, state.width, state.height);
-
-    // Reverse shatter animation on ESC / 退出
-    if (state.exitAnim) {
-      const anim = state.exitAnim;
-      const dt = Math.min(0.032, (now - anim.prev) / 1000);
-      anim.prev = now;
-      const progress = Math.min(1, (now - anim.start) / anim.duration);
-      const drag = Math.pow(0.08, dt);
-      const colorMix = easeOutCubic(progress);
-
-      for (const p of anim.particles) {
-        p.x += p.vx * dt;
-        p.y += p.vy * dt;
-        p.vx *= drag;
-        p.vy *= drag;
-        if (p.x < -16 || p.x > state.width + 16 || p.y < -16 || p.y > state.height + 16) continue;
-        const r = Math.round(p.sr + (p.tr - p.sr) * colorMix);
-        const g = Math.round(p.sg + (p.tg - p.sg) * colorMix);
-        const b = Math.round(p.sb + (p.tb - p.sb) * colorMix);
-        ctx.fillStyle = `rgb(${r},${g},${b})`;
-        const s = p.size * (1 + progress * 0.2);
-        ctx.fillRect(p.x - s * 0.5, p.y - s * 0.5, s, s);
-      }
-
-      ctx.restore();
-
-      if (progress >= 1 && !anim.navigated) {
-        anim.navigated = true;
-        try {
-          const limit = 520;
-          const stride = Math.max(1, anim.particles.length / limit);
-          const saved = [];
-          for (let k = 0; k < Math.min(limit, anim.particles.length); k += 1) {
-            const p = anim.particles[Math.floor(k * stride)];
-            saved.push([
-              Math.round((p.x / state.width) * 10000) / 10000,
-              Math.round((p.y / state.height) * 10000) / 10000,
-              Math.round(p.size * 10) / 10,
-              rgbToHex(
-                p.sr + (p.tr - p.sr) * colorMix,
-                p.sg + (p.tg - p.sg) * colorMix,
-                p.sb + (p.tb - p.sb) * colorMix,
-              ),
-            ]);
-          }
-          sessionStorage.setItem(
-            REVERSE_KEY,
-            JSON.stringify({ ts: Date.now(), particles: saved }),
-          );
-        } catch {
-          // Ignore storage errors.
-        }
-        window.location.href = anim.target;
-        return;
-      }
-
-      requestAnimationFrame(render);
-      return;
-    }
-
-    let introProgress = 1;
-    if (state.intro) {
-      introProgress = Math.min(1, (now - state.intro.start) / state.intro.duration);
-      if (introProgress >= 1) state.intro = null;
-    }
-
-    const activeEdge = state.hoveredEdge || state.pinnedEdge;
-    const anchorNode = state.hoveredNode || state.pinnedNode;
-    const neighborSet = anchorNode ? state.adjacency.get(anchorNode.id) : null;
-    const hasHighlight = Boolean(activeEdge || anchorNode);
-
-    if (state.intro && state.intro.extras.length > 0) {
-      const ease = easeOutCubic(introProgress);
-      const mistAlpha = Math.max(0, 1 - introProgress * 1.25) * 0.55;
-      if (mistAlpha > 0.01) {
-        for (const p of state.intro.extras) {
-          const x = p.sx + (p.tx - p.sx) * ease;
-          const y = p.sy + (p.ty - p.sy) * ease;
-          ctx.globalAlpha = mistAlpha;
-          ctx.fillStyle = p.color;
-          ctx.beginPath();
-          ctx.arc(x, y, p.r * (1 - ease * 0.4), 0, Math.PI * 2);
-          ctx.fill();
-        }
-        ctx.globalAlpha = 1;
-      }
-    }
-
-    const edgeReveal = state.intro ? Math.max(0, Math.min(1, (introProgress - 0.42) / 0.58)) : 1;
-    if (edgeReveal > 0.01) {
-      const highlightedEdges = [];
-
+    function findEdgeAt(sx, sy, threshold = 11) {
+      let best = null;
+      let bestDist = threshold;
       for (const edge of state.edges) {
         if (!isEdgeVisible(edge)) continue;
-        const isActive =
-          activeEdge === edge ||
-          (!activeEdge && anchorNode && (edge.sourceNode === anchorNode || edge.targetNode === anchorNode));
-
-        if (isActive) {
-          highlightedEdges.push(edge);
-          continue;
-        }
-
         const geom = computeEdgeGeometry(edge);
         if (!geom) continue;
-
-        ctx.save();
-        ctx.globalAlpha = edgeReveal * (hasHighlight ? 0.22 : 1);
-        ctx.beginPath();
-        ctx.moveTo(geom.x0, geom.y0);
-        ctx.quadraticCurveTo(geom.cx, geom.cy, geom.x2, geom.y2);
-        ctx.strokeStyle = hasHighlight ? tokens.edgeDim : tokens.edgeBase;
-        ctx.lineWidth = Math.max(0.85, Math.min(1.5, 1.05 * Math.sqrt(state.camera.scale)));
-        ctx.stroke();
-
-        const arrowSize = Math.max(5.5, Math.min(8.5, 6.8 * Math.sqrt(state.camera.scale)));
-        drawArrowhead(
-          geom.x2,
-          geom.y2,
-          geom.angle,
-          arrowSize,
-          hasHighlight ? tokens.edgeDim : tokens.edgeBase,
-        );
-        ctx.restore();
+        const d = pointToQuadraticDistance(sx, sy, geom);
+        if (d < bestDist) {
+          bestDist = d;
+          best = { edge, geom };
+        }
       }
-
-      for (const edge of highlightedEdges) {
-        const geom = computeEdgeGeometry(edge);
-        if (!geom) continue;
-        const isDirectlyHovered = activeEdge === edge;
-        const strokeColor = isDirectlyHovered
-          ? sectionColor(edge.sourceNode.section)
-          : tokens.edgeHighlight;
-
-        ctx.save();
-        ctx.globalAlpha = edgeReveal;
-        ctx.beginPath();
-        ctx.moveTo(geom.x0, geom.y0);
-        ctx.quadraticCurveTo(geom.cx, geom.cy, geom.x2, geom.y2);
-        ctx.strokeStyle = strokeColor;
-        ctx.lineWidth = isDirectlyHovered ? 2.4 : 1.75;
-        ctx.stroke();
-
-        const arrowSize = isDirectlyHovered ? 9.5 : 8;
-        drawArrowhead(geom.x2, geom.y2, geom.angle, arrowSize, strokeColor);
-        ctx.restore();
-      }
+      return best;
     }
 
-    const labelCandidates = [];
-
-    for (const node of state.nodes) {
-      if (!isNodeVisible(node)) continue;
-
-      const settled = worldToScreen(node.x, node.y);
-      let sx = settled.x;
-      let sy = settled.y;
-      let r = Math.max(2.6, node.r * state.camera.scale);
-
-      if (state.intro) {
-        const startInfo = state.intro.nodeStarts.get(node.id);
-        if (startInfo) {
-          const localT = Math.max(
-            0,
-            Math.min(1, (introProgress - startInfo.delay) / (1 - startInfo.delay)),
-          );
-          const ease = easeOutCubic(localT);
-          sx = startInfo.sx + (settled.x - startInfo.sx) * ease;
-          sy = startInfo.sy + (settled.y - startInfo.sy) * ease;
-          r = startInfo.sr + (r - startInfo.sr) * ease;
-        }
+    function buildLegend() {
+      if (!legendEl) return;
+      const counts = new Map();
+      for (const node of state.nodes) {
+        counts.set(node.section, (counts.get(node.section) || 0) + 1);
       }
 
-      if (sx < -40 || sx > state.width + 40 || sy < -40 || sy > state.height + 40) continue;
+      const sections = Object.keys(SECTION_META)
+        .filter((key) => (counts.get(key) || 0) > 0)
+        .sort((a, b) => SECTION_META[a].order - SECTION_META[b].order);
 
-      let emphasis = 'normal';
-      if (activeEdge) {
-        if (node === activeEdge.sourceNode || node === activeEdge.targetNode) {
-          emphasis = 'primary';
-        } else {
-          emphasis = 'dim';
-        }
-      } else if (anchorNode) {
-        if (node === anchorNode) {
-          emphasis = 'primary';
-        } else if (neighborSet?.has(node.id)) {
-          emphasis = 'neighbor';
-        } else {
-          emphasis = 'dim';
-        }
-      }
+      legendEl.innerHTML = '';
+      for (const section of sections) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'graph-legend__item';
+        btn.dataset.section = section;
+        btn.setAttribute('aria-pressed', 'true');
 
-      const color = sectionColor(node.section);
-      const alpha =
-        emphasis === 'dim'
-          ? 0.16
-          : node.degree === 0 && emphasis === 'normal'
-            ? 0.5
-            : 0.94;
+        const dot = document.createElement('span');
+        dot.className = 'graph-legend__dot';
+        dot.style.backgroundColor = sectionColor(section);
 
-      ctx.save();
-      ctx.globalAlpha = alpha;
+        const label = document.createElement('span');
+        label.textContent = sectionLabel(section);
 
-      if (state.originNodeId === node.id && now >= state.originPulseStart) {
-        const pulseElapsed = now - state.originPulseStart;
-        if (pulseElapsed < 1600) {
-          const pt = pulseElapsed / 1600;
-          ctx.beginPath();
-          ctx.arc(sx, sy, r + pt * 26, 0, Math.PI * 2);
-          ctx.strokeStyle = color;
-          ctx.lineWidth = 1.5;
-          ctx.globalAlpha = (1 - pt) * 0.65;
-          ctx.stroke();
-          ctx.globalAlpha = alpha;
-        }
-      }
-
-      if (emphasis === 'primary') {
-        ctx.beginPath();
-        ctx.arc(sx, sy, r + 4.2, 0, Math.PI * 2);
-        ctx.strokeStyle = tokens.ringHighlight;
-        ctx.lineWidth = 1.4;
-        ctx.stroke();
-      }
-
-      ctx.beginPath();
-      ctx.arc(sx, sy, r, 0, Math.PI * 2);
-      ctx.fillStyle = color;
-      ctx.fill();
-
-      ctx.strokeStyle = tokens.haloStroke;
-      ctx.lineWidth = emphasis === 'primary' ? 1.8 : 1.1;
-      ctx.stroke();
-      ctx.restore();
-
-      if (!state.intro || introProgress > 0.78) {
-        let priority = 0;
-        if (emphasis === 'primary') priority = 100;
-        else if (emphasis === 'neighbor') priority = 70 + node.degree;
-        else if (!hasHighlight) {
-          if (node.degree >= 5) priority = 50 + node.degree;
-          else if (node.degree >= 3 && state.camera.scale >= 0.9) priority = 35 + node.degree;
-          else if (node.degree >= 1 && state.camera.scale >= 1.35) priority = 20 + node.degree;
-          else if (state.camera.scale >= 2.1) priority = 10;
-        }
-
-        if (priority > 0) {
-          labelCandidates.push({ node, sx, sy, r, priority, emphasis });
-        }
-      }
-    }
-
-    if (labelCandidates.length > 0) {
-      labelCandidates.sort((a, b) => b.priority - a.priority);
-      const labelAlpha = state.intro ? Math.min(1, (introProgress - 0.78) / 0.22) : 1;
-      const placedBoxes = [];
-
-      ctx.save();
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'top';
-
-      for (const item of labelCandidates) {
-        const isPrimary = item.emphasis === 'primary';
-        const fontSize = isPrimary ? 12.5 : item.node.degree >= 8 ? 12 : 11;
-        ctx.font = `${isPrimary ? 600 : 400} ${fontSize}px -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", serif`;
-
-        const rawTitle = item.node.title;
-        const text = !isPrimary && rawTitle.length > 14 ? `${rawTitle.slice(0, 14)}…` : rawTitle;
-        const textW = ctx.measureText(text).width;
-        const x = item.sx;
-        const y = item.sy + item.r + 5;
-        const box = {
-          left: x - textW * 0.5 - 4,
-          right: x + textW * 0.5 + 4,
-          top: y - 2,
-          bottom: y + fontSize + 4,
-        };
-
-        if (!isPrimary) {
-          let collides = false;
-          for (const prev of placedBoxes) {
-            if (
-              box.left < prev.right &&
-              box.right > prev.left &&
-              box.top < prev.bottom &&
-              box.bottom > prev.top
-            ) {
-              collides = true;
-              break;
+        btn.appendChild(dot);
+        btn.appendChild(label);
+        btn.addEventListener(
+          'click',
+          () => {
+            const active = state.activeSections.has(section);
+            if (active && state.activeSections.size === 1) {
+              for (const key of sections) state.activeSections.add(key);
+            } else if (active) {
+              state.activeSections.delete(section);
+            } else {
+              state.activeSections.add(section);
             }
-          }
-          if (collides) continue;
-        }
-
-        placedBoxes.push(box);
-        ctx.globalAlpha = labelAlpha * (isPrimary ? 1 : item.emphasis === 'neighbor' ? 0.94 : 0.84);
-        ctx.lineWidth = 3.5;
-        ctx.strokeStyle = tokens.labelHalo;
-        ctx.lineJoin = 'round';
-        ctx.strokeText(text, x, y);
-        ctx.fillStyle = tokens.ink;
-        ctx.fillText(text, x, y);
-      }
-
-      ctx.restore();
-    }
-
-    ctx.restore();
-    requestAnimationFrame(render);
-  }
-
-  function zoomAt(sx, sy, factor) {
-    state.cameraAnim = null;
-    const worldBefore = screenToWorld(sx, sy);
-    const nextScale = Math.min(6.0, Math.max(0.22, state.camera.scale * factor));
-    state.camera.scale = nextScale;
-    state.camera.x = sx - state.width * 0.5 - worldBefore.x * nextScale;
-    state.camera.y = sy - state.height * 0.5 - worldBefore.y * nextScale;
-  }
-
-  function animateZoomAtCenter(factor) {
-    const cx = state.width * 0.5;
-    const cy = state.height * 0.5;
-    const worldBefore = screenToWorld(cx, cy);
-    const nextScale = Math.min(6.0, Math.max(0.22, state.camera.scale * factor));
-    animateCameraTo(
-      {
-        scale: nextScale,
-        x: cx - state.width * 0.5 - worldBefore.x * nextScale,
-        y: cy - state.height * 0.5 - worldBefore.y * nextScale,
-      },
-      200,
-    );
-  }
-
-  function pointerCoords(event) {
-    const rect = canvas.getBoundingClientRect();
-    return {
-      x: event.clientX - rect.left,
-      y: event.clientY - rect.top,
-    };
-  }
-
-  function bindInteractions() {
-    canvas.addEventListener('pointerdown', (event) => {
-      if (event.pointerType === 'mouse' && event.button !== 0) return;
-      canvas.setPointerCapture(event.pointerId);
-      const pos = pointerCoords(event);
-      state.activeTouches.set(event.pointerId, pos);
-
-      if (state.activeTouches.size === 2) {
-        const pts = Array.from(state.activeTouches.values());
-        state.pinchStartDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
-        state.pinchStartScale = state.camera.scale;
-        state.pinchStartMid = { x: (pts[0].x + pts[1].x) * 0.5, y: (pts[0].y + pts[1].y) * 0.5 };
-        state.pinchStartCam = { ...state.camera };
-        state.dragNode = null;
-        state.panStart = null;
-        state.didDrag = true;
-        return;
-      }
-
-      state.pointerDownPos = pos;
-      state.didDrag = false;
-      state.cameraAnim = null;
-
-      const hitNode = findNodeAt(pos.x, pos.y, event.pointerType === 'touch' ? 12 : 5);
-      if (hitNode && event.pointerType !== 'touch') {
-        state.dragNode = hitNode;
-        canvas.classList.add('is-dragging');
-      } else {
-        state.panStart = { x: pos.x, y: pos.y, camX: state.camera.x, camY: state.camera.y };
-        canvas.classList.add('is-dragging');
-      }
-    });
-
-    canvas.addEventListener('pointermove', (event) => {
-      const pos = pointerCoords(event);
-
-      if (state.activeTouches.has(event.pointerId)) {
-        state.activeTouches.set(event.pointerId, pos);
-      }
-
-      if (state.activeTouches.size === 2 && state.pinchStartMid && state.pinchStartCam) {
-        const pts = Array.from(state.activeTouches.values());
-        const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
-        const mid = { x: (pts[0].x + pts[1].x) * 0.5, y: (pts[0].y + pts[1].y) * 0.5 };
-        const nextScale = Math.min(6.0, Math.max(0.22, state.pinchStartScale * (dist / state.pinchStartDist)));
-        const worldMidX =
-          (state.pinchStartMid.x - state.width * 0.5 - state.pinchStartCam.x) / state.pinchStartScale;
-        const worldMidY =
-          (state.pinchStartMid.y - state.height * 0.5 - state.pinchStartCam.y) / state.pinchStartScale;
-        state.camera.scale = nextScale;
-        state.camera.x = mid.x - state.width * 0.5 - worldMidX * nextScale;
-        state.camera.y = mid.y - state.height * 0.5 - worldMidY * nextScale;
-        return;
-      }
-
-      if (state.pointerDownPos) {
-        const moveDist = Math.hypot(pos.x - state.pointerDownPos.x, pos.y - state.pointerDownPos.y);
-        if (moveDist > 5) {
-          state.didDrag = true;
-          hideArticlePopover(false);
-          hideQuotePopover(false);
-        }
-      }
-
-      if (state.dragNode) {
-        const world = screenToWorld(pos.x, pos.y);
-        state.dragNode.x = world.x;
-        state.dragNode.y = world.y;
-        if (state.dragNode.degree === 0) {
-          state.dragNode.homeX = world.x;
-          state.dragNode.homeY = world.y;
-        } else {
-          state.simAlpha = Math.max(state.simAlpha, 0.25);
-        }
-        return;
-      }
-
-      if (state.panStart) {
-        state.camera.x = state.panStart.camX + (pos.x - state.panStart.x);
-        state.camera.y = state.panStart.camY + (pos.y - state.panStart.y);
-        return;
-      }
-
-      if (event.pointerType === 'touch') return;
-
-      const hitNode = findNodeAt(pos.x, pos.y, 5);
-      // Keep the current article preview open while the pointer glides through the safe corridor.
-      if (isInArticleCorridor(pos.x, pos.y)) {
-        if (hitNode && hitNode === state.previewNode) {
-          state.hoveredNode = state.previewNode;
-          state.hoveredEdge = null;
-          canvas.classList.add('is-pointer');
-          if (state.articleHideTimer) {
-            clearTimeout(state.articleHideTimer);
-            state.articleHideTimer = null;
-          }
-        } else {
-          state.hoveredNode = state.previewNode;
-          state.hoveredEdge = null;
-          canvas.classList.remove('is-pointer');
-          scheduleHideArticlePopover(650);
-        }
-        return;
-      }
-
-      if (hitNode) {
-        const changed = state.hoveredNode !== hitNode;
-        state.hoveredNode = hitNode;
-        state.hoveredEdge = null;
-        canvas.classList.add('is-pointer');
-        hideQuotePopover(false);
-        if (changed) scheduleShowArticlePopover(hitNode);
-        return;
-      }
-
-      state.hoveredNode = null;
-      scheduleHideArticlePopover(380);
-
-      const hitEdge = findEdgeAt(pos.x, pos.y, 12);
-      if (hitEdge) {
-        const changed = state.hoveredEdge !== hitEdge.edge;
-        state.hoveredEdge = hitEdge.edge;
-        canvas.classList.add('is-pointer');
-        if (changed || quotePopoverEl.hidden) {
-          showQuotePopover(hitEdge.edge, pos.x, pos.y, false);
-        }
-        return;
-      }
-
-      state.hoveredEdge = null;
-      canvas.classList.remove('is-pointer');
-      scheduleHideQuotePopover();
-    });
-
-    function finishPointer(event) {
-      const pos = pointerCoords(event);
-      const wasTouch = event.pointerType === 'touch';
-      const wasClick = !state.didDrag && state.activeTouches.size <= 1;
-
-      state.activeTouches.delete(event.pointerId);
-      if (state.activeTouches.size < 2) {
-        state.pinchStartMid = null;
-        state.pinchStartCam = null;
-      }
-
-      state.dragNode = null;
-      state.panStart = null;
-      state.pointerDownPos = null;
-      canvas.classList.remove('is-dragging');
-
-      if (!wasClick) return;
-
-      const hitNode = findNodeAt(pos.x, pos.y, wasTouch ? 12 : 5);
-      if (hitNode) {
-        if (wasTouch) {
-          showArticlePopover(hitNode, pos.x, pos.y, true);
-        } else {
-          // Desktop single-click opens the article directly in the current tab.
-          window.location.href = hitNode.url;
-        }
-        return;
-      }
-
-      const hitEdge = findEdgeAt(pos.x, pos.y, wasTouch ? 18 : 12);
-      if (hitEdge) {
-        showQuotePopover(hitEdge.edge, pos.x, pos.y, true);
-        return;
-      }
-
-      hideArticlePopover(true);
-      hideQuotePopover(true);
-    }
-
-    canvas.addEventListener('pointerup', finishPointer);
-    canvas.addEventListener('pointercancel', finishPointer);
-
-    canvas.addEventListener('pointerleave', () => {
-      if (state.dragNode || state.panStart) return;
-      state.hoveredNode = null;
-      state.hoveredEdge = null;
-      canvas.classList.remove('is-pointer');
-      scheduleHideArticlePopover();
-      scheduleHideQuotePopover();
-    });
-
-    window.addEventListener(
-      'pointermove',
-      (event) => {
-        state.lastPointer = pointerCoords(event);
-      },
-      { passive: true },
-    );
-
-    // Global wheel handler: Figma/Maps-style Mac trackpad pinch + two-finger pan, mouse-wheel zoom,
-    // and unconditional prevention of browser-level viewport zoom so fixed HUD stays locked.
-    window.addEventListener(
-      'wheel',
-      (event) => {
-        const targetEl = event.target instanceof Element ? event.target : null;
-        const inScrollablePopover = Boolean(
-          targetEl?.closest('.graph-article-popover__body, .graph-quote-popover__list'),
+            syncLegendVisuals();
+            if (state.pinnedNode && !isNodeVisible(state.pinnedNode)) {
+              hideArticlePopover(true);
+            }
+            if (state.pinnedEdge && !isEdgeVisible(state.pinnedEdge)) {
+              hideQuotePopover(true);
+            }
+          },
+          { signal },
         );
-        const isPinch = event.ctrlKey || event.metaKey;
-        const pos = pointerCoords(event);
 
-        if (isPinch) {
-          event.preventDefault();
-          if (state.gestureActive) return;
-          const rawDy = event.deltaMode === 1 ? event.deltaY * 16 : event.deltaY;
-          const dy = Math.max(-45, Math.min(45, rawDy));
-          if (Math.abs(dy) > 0.01) {
-            zoomAt(pos.x, pos.y, Math.exp(-dy * 0.015));
-            hideArticlePopover(false);
-            hideQuotePopover(false);
-          }
-          return;
+        legendEl.appendChild(btn);
+      }
+    }
+
+    function syncLegendVisuals() {
+      if (!legendEl) return;
+      for (const btn of legendEl.querySelectorAll('.graph-legend__item')) {
+        const sec = btn.dataset.section;
+        const pressed = state.activeSections.has(sec);
+        btn.setAttribute('aria-pressed', pressed ? 'true' : 'false');
+        const dot = btn.querySelector('.graph-legend__dot');
+        if (dot) dot.style.backgroundColor = sectionColor(sec);
+      }
+      if ((state.hoveredNode || state.pinnedNode) && articleBadgeEl) {
+        const activeNode = state.pinnedNode || state.hoveredNode;
+        articleBadgeEl.style.backgroundColor = sectionColor(activeNode.section);
+      }
+    }
+
+    // ---- Node Hover / Tap Article Preview Popover ----
+    function positionFloatingCard(el, anchorX, anchorY, gap = 22) {
+      if (!el || mobileMedia.matches) return;
+      const margin = 16;
+      const topSafe = 66;
+      const bottomSafe = 58;
+      const rect = el.getBoundingClientRect();
+      const rightSpace = state.width - margin - (anchorX + gap);
+      const leftSpace = anchorX - gap - margin;
+
+      let left;
+      let top = anchorY - rect.height * 0.35;
+
+      if (rightSpace >= rect.width) {
+        left = anchorX + gap;
+      } else if (leftSpace >= rect.width) {
+        left = anchorX - gap - rect.width;
+      } else if (rightSpace >= leftSpace) {
+        left = Math.min(state.width - rect.width - margin, anchorX + gap);
+        top = anchorY + gap;
+        if (top + rect.height > state.height - bottomSafe) {
+          top = Math.max(topSafe, anchorY - gap - rect.height);
         }
-
-        if (inScrollablePopover) return;
-
-        event.preventDefault();
-
-        const isTrackpadPan =
-          event.deltaMode === 0 &&
-          (Math.abs(event.deltaX) > 0 ||
-            (typeof event.wheelDeltaY === 'number' && Math.abs(event.wheelDeltaY) % 120 !== 0) ||
-            Math.abs(event.deltaY) < 48);
-
-        if (isTrackpadPan) {
-          state.cameraAnim = null;
-          state.camera.x -= event.deltaX;
-          state.camera.y -= event.deltaY;
-          if (Math.hypot(event.deltaX, event.deltaY) > 1) {
-            hideArticlePopover(false);
-            hideQuotePopover(false);
-          }
-        } else {
-          const rawDy = event.deltaMode === 1 ? event.deltaY * 16 : event.deltaY;
-          const clamped = Math.max(-180, Math.min(180, rawDy));
-          if (Math.abs(clamped) > 0.01) {
-            zoomAt(pos.x, pos.y, Math.exp(-clamped * 0.0028));
-            hideArticlePopover(false);
-            hideQuotePopover(false);
-          }
+      } else {
+        left = Math.max(margin, anchorX - gap - rect.width);
+        top = anchorY + gap;
+        if (top + rect.height > state.height - bottomSafe) {
+          top = Math.max(topSafe, anchorY - gap - rect.height);
         }
-      },
-      { passive: false },
-    );
+      }
 
-    // Safari native trackpad pinch gestures (prevents browser page zoom & enables buttery 1:1 scaling).
-    window.addEventListener(
-      'gesturestart',
-      (event) => {
-        event.preventDefault();
-        state.gestureActive = true;
-        state.gestureLastScale = event.scale || 1;
-      },
-      { passive: false },
-    );
+      left = Math.max(margin, Math.min(state.width - rect.width - margin, left));
+      top = Math.max(topSafe, Math.min(state.height - rect.height - bottomSafe, top));
 
-    window.addEventListener(
-      'gesturechange',
-      (event) => {
-        event.preventDefault();
-        const curScale = event.scale || 1;
-        const prevScale = state.gestureLastScale || 1;
-        state.gestureLastScale = curScale;
-        const ratio = curScale / prevScale;
-        if (!Number.isFinite(ratio) || ratio <= 0) return;
+      el.style.left = `${Math.round(left)}px`;
+      el.style.top = `${Math.round(top)}px`;
+    }
 
-        const rect = canvas.getBoundingClientRect();
-        const ax = Number.isFinite(event.clientX) && event.clientX !== 0
-          ? event.clientX - rect.left
-          : state.lastPointer.x || state.width * 0.5;
-        const ay = Number.isFinite(event.clientY) && event.clientY !== 0
-          ? event.clientY - rect.top
-          : state.lastPointer.y || state.height * 0.5;
+    function pointInTriangle(px, py, ax, ay, bx, by, cx, cy) {
+      const d1 = (px - bx) * (ay - by) - (ax - bx) * (py - by);
+      const d2 = (px - cx) * (by - cy) - (bx - cx) * (py - cy);
+      const d3 = (px - ax) * (cy - ay) - (cx - ax) * (py - ay);
+      const hasNeg = d1 < 0 || d2 < 0 || d3 < 0;
+      const hasPos = d1 > 0 || d2 > 0 || d3 > 0;
+      return !(hasNeg && hasPos);
+    }
 
-        zoomAt(ax, ay, ratio);
-        hideArticlePopover(false);
-        hideQuotePopover(false);
-      },
-      { passive: false },
-    );
+    function isInArticleCorridor(px, py) {
+      if (!articlePopoverEl || articlePopoverEl.hidden || state.pinnedNode || !state.previewAnchor) {
+        return false;
+      }
+      const stageRect = stage.getBoundingClientRect();
+      const popRect = articlePopoverEl.getBoundingClientRect();
+      const left = popRect.left - stageRect.left;
+      const right = popRect.right - stageRect.left;
+      const top = popRect.top - stageRect.top;
+      const bottom = popRect.bottom - stageRect.top;
+      const pad = 12;
 
-    window.addEventListener(
-      'gestureend',
-      (event) => {
-        event.preventDefault();
-        state.gestureActive = false;
-        state.gestureLastScale = 1;
-      },
-      { passive: false },
-    );
+      if (px >= left - 4 && px <= right + 4 && py >= top - 4 && py <= bottom + 4) {
+        return true;
+      }
 
-    articlePopoverEl.addEventListener('pointerenter', () => {
-      state.articlePopoverHover = true;
+      const ax = state.previewAnchor.x;
+      const ay = state.previewAnchor.y;
+
+      if (left >= ax - 4 && pointInTriangle(px, py, ax - pad, ay, left + 4, top - pad, left + 4, bottom + pad)) {
+        return true;
+      }
+      if (right <= ax + 4 && pointInTriangle(px, py, ax + pad, ay, right - 4, top - pad, right - 4, bottom + pad)) {
+        return true;
+      }
+      if (top >= ay - 4 && pointInTriangle(px, py, ax, ay - pad, left - pad, top + 4, right + pad, top + 4)) {
+        return true;
+      }
+      if (bottom <= ay + 4 && pointInTriangle(px, py, ax, ay + pad, left - pad, bottom - 4, right + pad, bottom - 4)) {
+        return true;
+      }
+      return false;
+    }
+
+    function articleGapForNode(node) {
+      return Math.max(10, Math.round(node.r * state.camera.scale) + 8);
+    }
+
+    function showArticlePopover(node, anchorX, anchorY, pinned = false) {
+      if (!articlePopoverEl) return;
       if (state.articleHideTimer) {
         clearTimeout(state.articleHideTimer);
         state.articleHideTimer = null;
       }
-    });
+      hideQuotePopover(true);
 
-    articlePopoverEl.addEventListener('pointerleave', () => {
-      state.articlePopoverHover = false;
-      scheduleHideArticlePopover(240);
-    });
+      state.previewNode = node;
+      state.previewAnchor = { x: anchorX, y: anchorY };
 
-    quotePopoverEl.addEventListener('pointerenter', () => {
-      state.quotePopoverHover = true;
+      if (pinned) {
+        state.pinnedNode = node;
+        articlePopoverEl.classList.add('is-pinned');
+      } else {
+        articlePopoverEl.classList.remove('is-pinned');
+      }
+
+      if (articleBadgeEl) {
+        articleBadgeEl.textContent = node.isMomentEntry ? '此刻 · 单条' : sectionLabel(node.section);
+        articleBadgeEl.style.backgroundColor = sectionColor(node.section);
+      }
+      if (articleDateEl) articleDateEl.textContent = node.date || '';
+      if (articleStatsEl) {
+        articleStatsEl.textContent =
+          node.degree === 0 ? '' : `出链 ${node.outDegree} · 入链 ${node.inDegree}`;
+      }
+      if (articleTitleEl) articleTitleEl.textContent = node.title;
+      if (articleLinkEl) articleLinkEl.href = node.url;
+      if (articleBodyEl) {
+        articleBodyEl.scrollTop = 0;
+        const cached = articlePreviewCache.get(node.id);
+        if (cached !== undefined) {
+          articleBodyEl.innerHTML =
+            cached || '<p class="graph-article-popover__empty">暂无可预览的正文内容。</p>';
+        } else {
+          articleBodyEl.innerHTML = '<p class="graph-article-popover__loading">正在加载原文…</p>';
+        }
+      }
+
+      const gap = articleGapForNode(node);
+      articlePopoverEl.hidden = false;
+      positionFloatingCard(articlePopoverEl, anchorX, anchorY, gap);
+
+      if (articlePreviewCache.get(node.id) === undefined && articleBodyEl) {
+        const reqId = ++activePreviewReqId;
+        loadArticlePreview(node)
+          .then((html) => {
+            if (destroyed || reqId !== activePreviewReqId || articlePopoverEl.hidden) return;
+            articleBodyEl.innerHTML =
+              html || '<p class="graph-article-popover__empty">暂无可预览的正文内容。</p>';
+            positionFloatingCard(articlePopoverEl, anchorX, anchorY, gap);
+          })
+          .catch(() => {
+            if (destroyed || reqId !== activePreviewReqId || articlePopoverEl.hidden) return;
+            articleBodyEl.innerHTML =
+              '<p class="graph-article-popover__empty">原文加载失败，单击节点可直接打开。</p>';
+          });
+      }
+    }
+
+    function scheduleShowArticlePopover(node) {
+      if (!articlePopoverEl) return;
+      if (state.articleShowTimer) clearTimeout(state.articleShowTimer);
+      if (state.articleHideTimer) {
+        clearTimeout(state.articleHideTimer);
+        state.articleHideTimer = null;
+      }
+
+      const pos = worldToScreen(node.x, node.y);
+      const delay = !articlePopoverEl.hidden && !state.pinnedNode ? 80 : 140;
+      state.articleShowTimer = setTimeout(() => {
+        if (!destroyed && !state.exiting && state.hoveredNode === node && !state.dragNode && !state.panStart) {
+          showArticlePopover(node, pos.x, pos.y, false);
+        }
+      }, delay);
+    }
+
+    function scheduleHideArticlePopover(delay = 380) {
+      if (state.articleShowTimer) {
+        clearTimeout(state.articleShowTimer);
+        state.articleShowTimer = null;
+      }
+      if (state.pinnedNode) return;
+      if (state.articleHideTimer) clearTimeout(state.articleHideTimer);
+      state.articleHideTimer = setTimeout(() => {
+        if (!destroyed && !state.articlePopoverHover && !state.hoveredNode && !state.pinnedNode) {
+          if (articlePopoverEl) articlePopoverEl.hidden = true;
+          state.previewNode = null;
+          state.previewAnchor = null;
+        }
+      }, delay);
+    }
+
+    function hideArticlePopover(force = false) {
+      if (state.articleShowTimer) {
+        clearTimeout(state.articleShowTimer);
+        state.articleShowTimer = null;
+      }
+      if (state.articleHideTimer) {
+        clearTimeout(state.articleHideTimer);
+        state.articleHideTimer = null;
+      }
+      if (force) {
+        state.pinnedNode = null;
+        if (articlePopoverEl) articlePopoverEl.classList.remove('is-pinned');
+      }
+      activePreviewReqId += 1;
+      if (articlePopoverEl) articlePopoverEl.hidden = true;
+      state.previewNode = null;
+      state.previewAnchor = null;
+    }
+
+    // ---- Edge Hover / Tap Citation Quote Popover ----
+    function renderQuoteContent(container, quote) {
+      const p = document.createElement('p');
+      p.className = 'graph-quote-item';
+      const { text, start, end } = quote;
+
+      if (
+        typeof start === 'number' &&
+        typeof end === 'number' &&
+        start >= 0 &&
+        end > start &&
+        end <= text.length
+      ) {
+        if (start > 0) p.appendChild(document.createTextNode(text.slice(0, start)));
+        const mark = document.createElement('mark');
+        mark.textContent = text.slice(start, end);
+        p.appendChild(mark);
+        if (end < text.length) p.appendChild(document.createTextNode(text.slice(end)));
+      } else {
+        p.textContent = text;
+      }
+
+      container.appendChild(p);
+    }
+
+    function showQuotePopover(edge, screenX, screenY, pinned = false) {
+      if (!quotePopoverEl) return;
       if (state.quoteHideTimer) {
         clearTimeout(state.quoteHideTimer);
         state.quoteHideTimer = null;
       }
-    });
+      hideArticlePopover(true);
 
-    quotePopoverEl.addEventListener('pointerleave', () => {
-      state.quotePopoverHover = false;
-      scheduleHideQuotePopover();
-    });
-
-    articleCloseBtn.addEventListener('click', () => hideArticlePopover(true));
-    quoteCloseBtn.addEventListener('click', () => hideQuotePopover(true));
-
-    exitBtn.addEventListener('click', () => exitGraph());
-
-    toggleIsolatedBtn.addEventListener('click', () => {
-      state.hideIsolated = !state.hideIsolated;
-      toggleIsolatedBtn.setAttribute('aria-pressed', state.hideIsolated ? 'true' : 'false');
-      if (state.pinnedNode && !isNodeVisible(state.pinnedNode)) {
-        hideArticlePopover(true);
+      if (pinned) {
+        state.pinnedEdge = edge;
+        quotePopoverEl.classList.add('is-pinned');
+      } else {
+        quotePopoverEl.classList.remove('is-pinned');
       }
-      animateCameraTo(computeFitCamera(state.nodes.filter(isNodeVisible)), 420);
-    });
 
-    resetViewBtn.addEventListener('click', () => {
+      if (quoteSourceEl) quoteSourceEl.textContent = edge.sourceNode.title;
+      if (quoteTargetEl) quoteTargetEl.textContent = edge.targetNode.title;
+      if (quoteListEl) {
+        quoteListEl.innerHTML = '';
+        for (const quote of edge.quotes) {
+          renderQuoteContent(quoteListEl, quote);
+        }
+      }
+
+      quotePopoverEl.hidden = false;
+      positionFloatingCard(quotePopoverEl, screenX, screenY, 16);
+    }
+
+    function scheduleHideQuotePopover() {
+      if (state.pinnedEdge) return;
+      if (state.quoteHideTimer) clearTimeout(state.quoteHideTimer);
+      state.quoteHideTimer = setTimeout(() => {
+        if (!destroyed && !state.quotePopoverHover && !state.hoveredEdge && !state.pinnedEdge) {
+          if (quotePopoverEl) quotePopoverEl.hidden = true;
+        }
+      }, 260);
+    }
+
+    function hideQuotePopover(force = false) {
+      if (force) {
+        state.pinnedEdge = null;
+        if (quotePopoverEl) quotePopoverEl.classList.remove('is-pinned');
+      }
+      if (state.quoteHideTimer) {
+        clearTimeout(state.quoteHideTimer);
+        state.quoteHideTimer = null;
+      }
+      if (quotePopoverEl) quotePopoverEl.hidden = true;
+    }
+
+    function playExit(durationMs = EXIT_DURATION_MS) {
+      if (destroyed) return Promise.resolve();
+      state.exiting = true;
+      state.dragNode = null;
+      state.panStart = null;
+      state.hoveredNode = null;
+      state.hoveredEdge = null;
+      canvas.style.pointerEvents = 'none';
       hideArticlePopover(true);
       hideQuotePopover(true);
-      animateCameraTo(computeFitCamera(state.nodes.filter(isNodeVisible)), 420);
-    });
 
-    document.addEventListener('keydown', (event) => {
-      if (event.key === 'Escape') {
-        exitGraph();
+      if (reducedMotionMedia.matches || durationMs <= 0 || state.nodes.length === 0) {
+        return Promise.resolve();
+      }
+
+      const fitCam = computeFitCamera(state.nodes.filter(isNodeVisible));
+      const originNode = originPath ? state.nodeMap.get(originPath) : null;
+      const targetCam =
+        originNode && isNodeVisible(originNode)
+          ? computeNodeZoomCamera(originNode, Math.max(fitCam.scale * 2.1, state.camera.scale * 1.65))
+          : computeCenterZoomCamera(state.camera, 1.32);
+
+      animateCameraTo(targetCam, durationMs, easeOutQuart);
+
+      return new Promise((resolve) => {
+        resolveExitWait = resolve;
+        exitTimerId = window.setTimeout(() => {
+          exitTimerId = 0;
+          const done = resolveExitWait;
+          resolveExitWait = null;
+          if (done) done();
+        }, durationMs);
+      });
+    }
+
+    function requestExit() {
+      if (state.exiting || destroyed) return;
+      if (mode === 'overlay' && onExitRequest) {
+        onExitRequest();
+        return;
+      }
+      const target = state.returnUrl || '/';
+      stage.classList.add('is-leaving');
+      playExit(STANDALONE_EXIT_DURATION_MS).then(() => {
+        if (!destroyed) {
+          window.location.href = target;
+        }
+      });
+    }
+
+    function diveIntoNode(node, url) {
+      if (state.exiting || destroyed) return;
+      const targetUrl = url || node?.url;
+      if (!targetUrl) return;
+
+      if (mode === 'overlay' && onExitRequest && isSameOriginPage(targetUrl, originPath)) {
+        onExitRequest();
         return;
       }
 
-      const activeTag = document.activeElement?.tagName;
-      if (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || document.activeElement?.isContentEditable) {
+      state.exiting = true;
+      state.dragNode = null;
+      state.panStart = null;
+      state.hoveredNode = null;
+      state.hoveredEdge = null;
+      canvas.style.pointerEvents = 'none';
+      hideArticlePopover(true);
+      hideQuotePopover(true);
+
+      try {
+        fetch(targetUrl, { credentials: 'same-origin' }).catch(() => {});
+      } catch {
+        // Ignore prefetch errors.
+      }
+
+      if (reducedMotionMedia.matches || !node) {
+        window.location.href = targetUrl;
         return;
       }
 
-      if (event.key === '+' || event.key === '=') {
-        event.preventDefault();
-        animateZoomAtCenter(1.3);
-      } else if (event.key === '-' || event.key === '_') {
-        event.preventDefault();
-        animateZoomAtCenter(1 / 1.3);
-      } else if (event.key === '0') {
-        event.preventDefault();
+      const fitCam = computeFitCamera(state.nodes.filter(isNodeVisible));
+      const targetScale = Math.min(5.0, Math.max(state.camera.scale * 1.85, fitCam.scale * 2.2));
+      stage.classList.add('is-diving');
+      animateCameraTo(computeNodeZoomCamera(node, targetScale), DIVE_DURATION_MS, easeOutQuart);
+
+      diveTimerId = window.setTimeout(() => {
+        diveTimerId = 0;
+        if (!destroyed) {
+          window.location.href = targetUrl;
+        }
+      }, DIVE_DURATION_MS);
+    }
+
+    function resize() {
+      if (destroyed) return;
+      const rect = stage.getBoundingClientRect();
+      state.width = Math.max(1, Math.round(rect.width));
+      state.height = Math.max(1, Math.round(rect.height));
+      state.dpr = Math.min(window.devicePixelRatio || 1, 2);
+      canvas.width = Math.round(state.width * state.dpr);
+      canvas.height = Math.round(state.height * state.dpr);
+    }
+
+    function drawArrowhead(tipX, tipY, angle, size, fillStyle) {
+      ctx.save();
+      ctx.translate(tipX, tipY);
+      ctx.rotate(angle);
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(-size, -size * 0.46);
+      ctx.lineTo(-size * 0.78, 0);
+      ctx.lineTo(-size, size * 0.46);
+      ctx.closePath();
+      ctx.fillStyle = fillStyle;
+      ctx.fill();
+      ctx.restore();
+    }
+
+    function render(now) {
+      if (destroyed) return;
+
+      if (state.cameraAnim) {
+        const anim = state.cameraAnim;
+        const t = Math.min(1, (now - anim.start) / anim.duration);
+        const e = anim.easing ? anim.easing(t) : easeInOutCubic(t);
+        state.camera.x = anim.from.x + (anim.to.x - anim.from.x) * e;
+        state.camera.y = anim.from.y + (anim.to.y - anim.from.y) * e;
+        state.camera.scale = anim.from.scale + (anim.to.scale - anim.from.scale) * e;
+        if (t >= 1) state.cameraAnim = null;
+      }
+
+      if (state.simAlpha > 0.005) {
+        const connected = state.nodes.filter((n) => n.degree > 0);
+        stepConnectedForces(connected, state.edges, state.simAlpha, state.dragNode);
+        state.simAlpha *= state.dragNode ? 0.94 : 0.88;
+      }
+
+      if (!reducedMotionMedia.matches) {
+        const timeSec = now * 0.00045;
+        for (const n of state.nodes) {
+          if (n.degree === 0 && n !== state.dragNode) {
+            n.x = n.homeX + Math.cos(timeSec + n.phase) * 2.6;
+            n.y = n.homeY + Math.sin(timeSec * 0.85 + n.phase) * 2.6;
+          }
+        }
+      }
+
+      const tokens = themeTokens();
+      ctx.save();
+      ctx.scale(state.dpr, state.dpr);
+      ctx.clearRect(0, 0, state.width, state.height);
+
+      let revealProgress = 1;
+      if (state.revealAnim) {
+        revealProgress = Math.min(1, (now - state.revealAnim.start) / state.revealAnim.duration);
+        if (revealProgress >= 1) state.revealAnim = null;
+      }
+
+      const activeEdge = state.hoveredEdge || state.pinnedEdge;
+      const anchorNode = state.hoveredNode || state.pinnedNode;
+      const neighborSet = anchorNode ? state.adjacency.get(anchorNode.id) : null;
+      const hasHighlight = Boolean(activeEdge || anchorNode);
+
+      const edgeReveal = state.revealAnim
+        ? Math.max(0, Math.min(1, (revealProgress - 0.15) / 0.7))
+        : 1;
+
+      if (edgeReveal > 0.01) {
+        const highlightedEdges = [];
+
+        for (const edge of state.edges) {
+          if (!isEdgeVisible(edge)) continue;
+          const isActive =
+            activeEdge === edge ||
+            (!activeEdge && anchorNode && (edge.sourceNode === anchorNode || edge.targetNode === anchorNode));
+
+          if (isActive) {
+            highlightedEdges.push(edge);
+            continue;
+          }
+
+          const geom = computeEdgeGeometry(edge);
+          if (!geom) continue;
+
+          ctx.save();
+          ctx.globalAlpha = edgeReveal * (hasHighlight ? 0.22 : 1);
+          ctx.beginPath();
+          ctx.moveTo(geom.x0, geom.y0);
+          ctx.quadraticCurveTo(geom.cx, geom.cy, geom.x2, geom.y2);
+          ctx.strokeStyle = hasHighlight ? tokens.edgeDim : tokens.edgeBase;
+          ctx.lineWidth = Math.max(0.85, Math.min(1.5, 1.05 * Math.sqrt(state.camera.scale)));
+          ctx.stroke();
+
+          const arrowSize = Math.max(5.5, Math.min(8.5, 6.8 * Math.sqrt(state.camera.scale)));
+          drawArrowhead(
+            geom.x2,
+            geom.y2,
+            geom.angle,
+            arrowSize,
+            hasHighlight ? tokens.edgeDim : tokens.edgeBase,
+          );
+          ctx.restore();
+        }
+
+        for (const edge of highlightedEdges) {
+          const geom = computeEdgeGeometry(edge);
+          if (!geom) continue;
+          const isDirectlyHovered = activeEdge === edge;
+          const strokeColor = isDirectlyHovered
+            ? sectionColor(edge.sourceNode.section)
+            : tokens.edgeHighlight;
+
+          ctx.save();
+          ctx.globalAlpha = edgeReveal;
+          ctx.beginPath();
+          ctx.moveTo(geom.x0, geom.y0);
+          ctx.quadraticCurveTo(geom.cx, geom.cy, geom.x2, geom.y2);
+          ctx.strokeStyle = strokeColor;
+          ctx.lineWidth = isDirectlyHovered ? 2.4 : 1.75;
+          ctx.stroke();
+
+          const arrowSize = isDirectlyHovered ? 9.5 : 8;
+          drawArrowhead(geom.x2, geom.y2, geom.angle, arrowSize, strokeColor);
+          ctx.restore();
+        }
+      }
+
+      const labelReveal = state.revealAnim
+        ? Math.max(0, Math.min(1, (revealProgress - 0.45) / 0.55))
+        : 1;
+      const labelCandidates = [];
+
+      for (const node of state.nodes) {
+        if (!isNodeVisible(node)) continue;
+
+        const pos = worldToScreen(node.x, node.y);
+        const sx = pos.x;
+        const sy = pos.y;
+        const r = Math.max(2.6, node.r * state.camera.scale);
+
+        if (sx < -40 || sx > state.width + 40 || sy < -40 || sy > state.height + 40) continue;
+
+        let emphasis = 'normal';
+        if (activeEdge) {
+          if (node === activeEdge.sourceNode || node === activeEdge.targetNode) {
+            emphasis = 'primary';
+          } else {
+            emphasis = 'dim';
+          }
+        } else if (anchorNode) {
+          if (node === anchorNode) {
+            emphasis = 'primary';
+          } else if (neighborSet?.has(node.id)) {
+            emphasis = 'neighbor';
+          } else {
+            emphasis = 'dim';
+          }
+        }
+
+        const color = sectionColor(node.section);
+        const alpha =
+          emphasis === 'dim'
+            ? 0.16
+            : node.degree === 0 && emphasis === 'normal'
+              ? 0.5
+              : 0.94;
+
+        ctx.save();
+        ctx.globalAlpha = alpha;
+
+        if (state.originNodeId === node.id && now >= state.originPulseStart) {
+          const pulseElapsed = now - state.originPulseStart;
+          if (pulseElapsed < 1400) {
+            const pt = pulseElapsed / 1400;
+            const pe = easeOutQuart(pt);
+            ctx.beginPath();
+            ctx.arc(sx, sy, r + pe * 28, 0, Math.PI * 2);
+            ctx.strokeStyle = color;
+            ctx.lineWidth = 1.6;
+            ctx.globalAlpha = (1 - pt) * 0.65;
+            ctx.stroke();
+            ctx.globalAlpha = alpha;
+          }
+        }
+
+        if (emphasis === 'primary') {
+          ctx.beginPath();
+          ctx.arc(sx, sy, r + 4.2, 0, Math.PI * 2);
+          ctx.strokeStyle = tokens.ringHighlight;
+          ctx.lineWidth = 1.4;
+          ctx.stroke();
+        }
+
+        ctx.beginPath();
+        ctx.arc(sx, sy, r, 0, Math.PI * 2);
+        ctx.fillStyle = color;
+        ctx.fill();
+
+        ctx.strokeStyle = tokens.haloStroke;
+        ctx.lineWidth = emphasis === 'primary' ? 1.8 : 1.1;
+        ctx.stroke();
+        ctx.restore();
+
+        if (labelReveal > 0.01) {
+          let priority = 0;
+          if (emphasis === 'primary') priority = 100;
+          else if (emphasis === 'neighbor') priority = 70 + node.degree;
+          else if (!hasHighlight) {
+            if (node.degree >= 5) priority = 50 + node.degree;
+            else if (node.degree >= 3 && state.camera.scale >= 0.9) priority = 35 + node.degree;
+            else if (node.degree >= 1 && state.camera.scale >= 1.35) priority = 20 + node.degree;
+            else if (state.camera.scale >= 2.1) priority = 10;
+          }
+
+          if (priority > 0) {
+            labelCandidates.push({ node, sx, sy, r, priority, emphasis });
+          }
+        }
+      }
+
+      if (labelCandidates.length > 0 && labelReveal > 0.01) {
+        labelCandidates.sort((a, b) => b.priority - a.priority);
+        const placedBoxes = [];
+
+        ctx.save();
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'top';
+
+        for (const item of labelCandidates) {
+          const isPrimary = item.emphasis === 'primary';
+          const fontSize = isPrimary ? 12.5 : item.node.degree >= 8 ? 12 : 11;
+          ctx.font = `${isPrimary ? 600 : 400} ${fontSize}px -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Noto Sans CJK SC", serif`;
+
+          const rawTitle = item.node.title;
+          const text = !isPrimary && rawTitle.length > 14 ? `${rawTitle.slice(0, 14)}…` : rawTitle;
+          const textW = ctx.measureText(text).width;
+          const x = item.sx;
+          const y = item.sy + item.r + 5;
+          const box = {
+            left: x - textW * 0.5 - 4,
+            right: x + textW * 0.5 + 4,
+            top: y - 2,
+            bottom: y + fontSize + 4,
+          };
+
+          if (!isPrimary) {
+            let collides = false;
+            for (const prev of placedBoxes) {
+              if (
+                box.left < prev.right &&
+                box.right > prev.left &&
+                box.top < prev.bottom &&
+                box.bottom > prev.top
+              ) {
+                collides = true;
+                break;
+              }
+            }
+            if (collides) continue;
+          }
+
+          placedBoxes.push(box);
+          ctx.globalAlpha = labelReveal * (isPrimary ? 1 : item.emphasis === 'neighbor' ? 0.94 : 0.84);
+          ctx.lineWidth = 3.5;
+          ctx.strokeStyle = tokens.labelHalo;
+          ctx.lineJoin = 'round';
+          ctx.strokeText(text, x, y);
+          ctx.fillStyle = tokens.ink;
+          ctx.fillText(text, x, y);
+        }
+
+        ctx.restore();
+      }
+
+      ctx.restore();
+      rafId = requestAnimationFrame(render);
+    }
+
+    function zoomAt(sx, sy, factor) {
+      state.cameraAnim = null;
+      const worldBefore = screenToWorld(sx, sy);
+      const nextScale = Math.min(6.0, Math.max(0.22, state.camera.scale * factor));
+      state.camera.scale = nextScale;
+      state.camera.x = sx - state.width * 0.5 - worldBefore.x * nextScale;
+      state.camera.y = sy - state.height * 0.5 - worldBefore.y * nextScale;
+    }
+
+    function animateZoomAtCenter(factor) {
+      const cx = state.width * 0.5;
+      const cy = state.height * 0.5;
+      const worldBefore = screenToWorld(cx, cy);
+      const nextScale = Math.min(6.0, Math.max(0.22, state.camera.scale * factor));
+      animateCameraTo(
+        {
+          scale: nextScale,
+          x: cx - state.width * 0.5 - worldBefore.x * nextScale,
+          y: cy - state.height * 0.5 - worldBefore.y * nextScale,
+        },
+        200,
+      );
+    }
+
+    function pointerCoords(event) {
+      const rect = canvas.getBoundingClientRect();
+      return {
+        x: event.clientX - rect.left,
+        y: event.clientY - rect.top,
+      };
+    }
+
+    function bindInteractions() {
+      canvas.addEventListener(
+        'pointerdown',
+        (event) => {
+          if (state.exiting) return;
+          if (event.pointerType === 'mouse' && event.button !== 0) return;
+          canvas.setPointerCapture(event.pointerId);
+          const pos = pointerCoords(event);
+          state.activeTouches.set(event.pointerId, pos);
+
+          if (state.activeTouches.size === 2) {
+            const pts = Array.from(state.activeTouches.values());
+            state.pinchStartDist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
+            state.pinchStartScale = state.camera.scale;
+            state.pinchStartMid = { x: (pts[0].x + pts[1].x) * 0.5, y: (pts[0].y + pts[1].y) * 0.5 };
+            state.pinchStartCam = { ...state.camera };
+            state.dragNode = null;
+            state.panStart = null;
+            state.didDrag = true;
+            return;
+          }
+
+          state.pointerDownPos = pos;
+          state.didDrag = false;
+          state.cameraAnim = null;
+
+          const hitNode = findNodeAt(pos.x, pos.y, event.pointerType === 'touch' ? 12 : 5);
+          if (hitNode && event.pointerType !== 'touch') {
+            state.dragNode = hitNode;
+            canvas.classList.add('is-dragging');
+          } else {
+            state.panStart = { x: pos.x, y: pos.y, camX: state.camera.x, camY: state.camera.y };
+            canvas.classList.add('is-dragging');
+          }
+        },
+        { signal },
+      );
+
+      canvas.addEventListener(
+        'pointermove',
+        (event) => {
+          if (state.exiting) return;
+          const pos = pointerCoords(event);
+
+          if (state.activeTouches.has(event.pointerId)) {
+            state.activeTouches.set(event.pointerId, pos);
+          }
+
+          if (state.activeTouches.size === 2 && state.pinchStartMid && state.pinchStartCam) {
+            const pts = Array.from(state.activeTouches.values());
+            const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
+            const mid = { x: (pts[0].x + pts[1].x) * 0.5, y: (pts[0].y + pts[1].y) * 0.5 };
+            const nextScale = Math.min(6.0, Math.max(0.22, state.pinchStartScale * (dist / state.pinchStartDist)));
+            const worldMidX =
+              (state.pinchStartMid.x - state.width * 0.5 - state.pinchStartCam.x) / state.pinchStartScale;
+            const worldMidY =
+              (state.pinchStartMid.y - state.height * 0.5 - state.pinchStartCam.y) / state.pinchStartScale;
+            state.camera.scale = nextScale;
+            state.camera.x = mid.x - state.width * 0.5 - worldMidX * nextScale;
+            state.camera.y = mid.y - state.height * 0.5 - worldMidY * nextScale;
+            return;
+          }
+
+          if (state.pointerDownPos) {
+            const moveDist = Math.hypot(pos.x - state.pointerDownPos.x, pos.y - state.pointerDownPos.y);
+            if (moveDist > 5) {
+              state.didDrag = true;
+              hideArticlePopover(false);
+              hideQuotePopover(false);
+            }
+          }
+
+          if (state.dragNode) {
+            const world = screenToWorld(pos.x, pos.y);
+            state.dragNode.x = world.x;
+            state.dragNode.y = world.y;
+            if (state.dragNode.degree === 0) {
+              state.dragNode.homeX = world.x;
+              state.dragNode.homeY = world.y;
+            } else {
+              state.simAlpha = Math.max(state.simAlpha, 0.25);
+            }
+            return;
+          }
+
+          if (state.panStart) {
+            state.camera.x = state.panStart.camX + (pos.x - state.panStart.x);
+            state.camera.y = state.panStart.camY + (pos.y - state.panStart.y);
+            return;
+          }
+
+          if (event.pointerType === 'touch') return;
+
+          const hitNode = findNodeAt(pos.x, pos.y, 5);
+          if (isInArticleCorridor(pos.x, pos.y)) {
+            if (hitNode && hitNode === state.previewNode) {
+              state.hoveredNode = state.previewNode;
+              state.hoveredEdge = null;
+              canvas.classList.add('is-pointer');
+              if (state.articleHideTimer) {
+                clearTimeout(state.articleHideTimer);
+                state.articleHideTimer = null;
+              }
+            } else {
+              state.hoveredNode = state.previewNode;
+              state.hoveredEdge = null;
+              canvas.classList.remove('is-pointer');
+              scheduleHideArticlePopover(650);
+            }
+            return;
+          }
+
+          if (hitNode) {
+            const changed = state.hoveredNode !== hitNode;
+            state.hoveredNode = hitNode;
+            state.hoveredEdge = null;
+            canvas.classList.add('is-pointer');
+            hideQuotePopover(false);
+            if (changed) scheduleShowArticlePopover(hitNode);
+            return;
+          }
+
+          state.hoveredNode = null;
+          scheduleHideArticlePopover(380);
+
+          const hitEdge = findEdgeAt(pos.x, pos.y, 12);
+          if (hitEdge) {
+            const changed = state.hoveredEdge !== hitEdge.edge;
+            state.hoveredEdge = hitEdge.edge;
+            canvas.classList.add('is-pointer');
+            if (changed || (quotePopoverEl && quotePopoverEl.hidden)) {
+              showQuotePopover(hitEdge.edge, pos.x, pos.y, false);
+            }
+            return;
+          }
+
+          state.hoveredEdge = null;
+          canvas.classList.remove('is-pointer');
+          scheduleHideQuotePopover();
+        },
+        { signal },
+      );
+
+      function finishPointer(event) {
+        const pos = pointerCoords(event);
+        const wasTouch = event.pointerType === 'touch';
+        const wasClick = !state.didDrag && state.activeTouches.size <= 1;
+
+        state.activeTouches.delete(event.pointerId);
+        if (state.activeTouches.size < 2) {
+          state.pinchStartMid = null;
+          state.pinchStartCam = null;
+        }
+
+        state.dragNode = null;
+        state.panStart = null;
+        state.pointerDownPos = null;
+        canvas.classList.remove('is-dragging');
+
+        if (!wasClick || state.exiting) return;
+
+        const hitNode = findNodeAt(pos.x, pos.y, wasTouch ? 12 : 5);
+        if (hitNode) {
+          if (wasTouch) {
+            showArticlePopover(hitNode, pos.x, pos.y, true);
+          } else {
+            diveIntoNode(hitNode, hitNode.url);
+          }
+          return;
+        }
+
+        const hitEdge = findEdgeAt(pos.x, pos.y, wasTouch ? 18 : 12);
+        if (hitEdge) {
+          showQuotePopover(hitEdge.edge, pos.x, pos.y, true);
+          return;
+        }
+
         hideArticlePopover(true);
         hideQuotePopover(true);
-        animateCameraTo(computeFitCamera(state.nodes.filter(isNodeVisible)), 320);
       }
-    });
 
-    window.addEventListener('resize', () => {
-      resize();
-    });
+      canvas.addEventListener('pointerup', finishPointer, { signal });
+      canvas.addEventListener('pointercancel', finishPointer, { signal });
 
-    darkMedia.addEventListener('change', () => {
-      syncLegendVisuals();
-    });
+      canvas.addEventListener(
+        'pointerleave',
+        () => {
+          if (state.dragNode || state.panStart || state.exiting) return;
+          state.hoveredNode = null;
+          state.hoveredEdge = null;
+          canvas.classList.remove('is-pointer');
+          scheduleHideArticlePopover();
+          scheduleHideQuotePopover();
+        },
+        { signal },
+      );
+
+      window.addEventListener(
+        'pointermove',
+        (event) => {
+          state.lastPointer = pointerCoords(event);
+        },
+        { passive: true, signal },
+      );
+
+      window.addEventListener(
+        'wheel',
+        (event) => {
+          if (state.exiting) return;
+          const targetEl = event.target instanceof Element ? event.target : null;
+          const inScrollablePopover = Boolean(
+            targetEl?.closest('.graph-article-popover__body, .graph-quote-popover__list'),
+          );
+          const isPinch = event.ctrlKey || event.metaKey;
+          const pos = pointerCoords(event);
+
+          if (isPinch) {
+            event.preventDefault();
+            if (state.gestureActive) return;
+            const rawDy = event.deltaMode === 1 ? event.deltaY * 16 : event.deltaY;
+            const dy = Math.max(-45, Math.min(45, rawDy));
+            if (Math.abs(dy) > 0.01) {
+              zoomAt(pos.x, pos.y, Math.exp(-dy * 0.015));
+              hideArticlePopover(false);
+              hideQuotePopover(false);
+            }
+            return;
+          }
+
+          if (inScrollablePopover) return;
+
+          event.preventDefault();
+
+          const isTrackpadPan =
+            event.deltaMode === 0 &&
+            (Math.abs(event.deltaX) > 0 ||
+              (typeof event.wheelDeltaY === 'number' && Math.abs(event.wheelDeltaY) % 120 !== 0) ||
+              Math.abs(event.deltaY) < 48);
+
+          if (isTrackpadPan) {
+            state.cameraAnim = null;
+            state.camera.x -= event.deltaX;
+            state.camera.y -= event.deltaY;
+            if (Math.hypot(event.deltaX, event.deltaY) > 1) {
+              hideArticlePopover(false);
+              hideQuotePopover(false);
+            }
+          } else {
+            const rawDy = event.deltaMode === 1 ? event.deltaY * 16 : event.deltaY;
+            const clamped = Math.max(-180, Math.min(180, rawDy));
+            if (Math.abs(clamped) > 0.01) {
+              zoomAt(pos.x, pos.y, Math.exp(-clamped * 0.0028));
+              hideArticlePopover(false);
+              hideQuotePopover(false);
+            }
+          }
+        },
+        { passive: false, signal },
+      );
+
+      window.addEventListener(
+        'gesturestart',
+        (event) => {
+          event.preventDefault();
+          state.gestureActive = true;
+          state.gestureLastScale = event.scale || 1;
+        },
+        { passive: false, signal },
+      );
+
+      window.addEventListener(
+        'gesturechange',
+        (event) => {
+          event.preventDefault();
+          if (state.exiting) return;
+          const curScale = event.scale || 1;
+          const prevScale = state.gestureLastScale || 1;
+          state.gestureLastScale = curScale;
+          const ratio = curScale / prevScale;
+          if (!Number.isFinite(ratio) || ratio <= 0) return;
+
+          const rect = canvas.getBoundingClientRect();
+          const ax =
+            Number.isFinite(event.clientX) && event.clientX !== 0
+              ? event.clientX - rect.left
+              : state.lastPointer.x || state.width * 0.5;
+          const ay =
+            Number.isFinite(event.clientY) && event.clientY !== 0
+              ? event.clientY - rect.top
+              : state.lastPointer.y || state.height * 0.5;
+
+          zoomAt(ax, ay, ratio);
+          hideArticlePopover(false);
+          hideQuotePopover(false);
+        },
+        { passive: false, signal },
+      );
+
+      window.addEventListener(
+        'gestureend',
+        (event) => {
+          event.preventDefault();
+          state.gestureActive = false;
+          state.gestureLastScale = 1;
+        },
+        { passive: false, signal },
+      );
+
+      if (articlePopoverEl) {
+        articlePopoverEl.addEventListener(
+          'pointerenter',
+          () => {
+            state.articlePopoverHover = true;
+            if (state.articleHideTimer) {
+              clearTimeout(state.articleHideTimer);
+              state.articleHideTimer = null;
+            }
+          },
+          { signal },
+        );
+
+        articlePopoverEl.addEventListener(
+          'pointerleave',
+          () => {
+            state.articlePopoverHover = false;
+            scheduleHideArticlePopover(240);
+          },
+          { signal },
+        );
+      }
+
+      if (articleLinkEl) {
+        articleLinkEl.addEventListener(
+          'click',
+          (event) => {
+            if (event.defaultPrevented || event.button !== 0) return;
+            if (event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+            if (!state.pinnedNode) return;
+            event.preventDefault();
+            diveIntoNode(state.pinnedNode, articleLinkEl.href);
+          },
+          { signal },
+        );
+      }
+
+      if (quotePopoverEl) {
+        quotePopoverEl.addEventListener(
+          'pointerenter',
+          () => {
+            state.quotePopoverHover = true;
+            if (state.quoteHideTimer) {
+              clearTimeout(state.quoteHideTimer);
+              state.quoteHideTimer = null;
+            }
+          },
+          { signal },
+        );
+
+        quotePopoverEl.addEventListener(
+          'pointerleave',
+          () => {
+            state.quotePopoverHover = false;
+            scheduleHideQuotePopover();
+          },
+          { signal },
+        );
+      }
+
+      if (articleCloseBtn) {
+        articleCloseBtn.addEventListener('click', () => hideArticlePopover(true), { signal });
+      }
+      if (quoteCloseBtn) {
+        quoteCloseBtn.addEventListener('click', () => hideQuotePopover(true), { signal });
+      }
+      if (exitBtn) {
+        exitBtn.addEventListener('click', () => requestExit(), { signal });
+      }
+
+      if (toggleIsolatedBtn) {
+        toggleIsolatedBtn.addEventListener(
+          'click',
+          () => {
+            state.hideIsolated = !state.hideIsolated;
+            toggleIsolatedBtn.setAttribute('aria-pressed', state.hideIsolated ? 'true' : 'false');
+            if (state.pinnedNode && !isNodeVisible(state.pinnedNode)) {
+              hideArticlePopover(true);
+            }
+            animateCameraTo(computeFitCamera(state.nodes.filter(isNodeVisible)), 420);
+          },
+          { signal },
+        );
+      }
+
+      if (resetViewBtn) {
+        resetViewBtn.addEventListener(
+          'click',
+          () => {
+            hideArticlePopover(true);
+            hideQuotePopover(true);
+            animateCameraTo(computeFitCamera(state.nodes.filter(isNodeVisible)), 420);
+          },
+          { signal },
+        );
+      }
+
+      document.addEventListener(
+        'keydown',
+        (event) => {
+          if (event.key === 'Escape') {
+            event.preventDefault();
+            requestExit();
+            return;
+          }
+
+          if (state.exiting) return;
+          const activeTag = document.activeElement?.tagName;
+          if (activeTag === 'INPUT' || activeTag === 'TEXTAREA' || document.activeElement?.isContentEditable) {
+            return;
+          }
+
+          if (event.key === '+' || event.key === '=') {
+            event.preventDefault();
+            animateZoomAtCenter(1.3);
+          } else if (event.key === '-' || event.key === '_') {
+            event.preventDefault();
+            animateZoomAtCenter(1 / 1.3);
+          } else if (event.key === '0') {
+            event.preventDefault();
+            hideArticlePopover(true);
+            hideQuotePopover(true);
+            animateCameraTo(computeFitCamera(state.nodes.filter(isNodeVisible)), 320);
+          }
+        },
+        { signal },
+      );
+
+      window.addEventListener('resize', () => resize(), { signal });
+
+      if (typeof darkMedia.addEventListener === 'function') {
+        darkMedia.addEventListener('change', () => syncLegendVisuals(), { signal });
+      }
+
+      if (mode === 'standalone') {
+        window.addEventListener(
+          'pageshow',
+          (event) => {
+            if (!event.persisted || destroyed) return;
+            stage.classList.remove('is-diving', 'is-leaving');
+            canvas.style.pointerEvents = '';
+            state.exiting = false;
+            if (exitTimerId) {
+              clearTimeout(exitTimerId);
+              exitTimerId = 0;
+            }
+            if (diveTimerId) {
+              clearTimeout(diveTimerId);
+              diveTimerId = 0;
+            }
+            if (state.loaded) {
+              state.cameraAnim = null;
+              state.camera = computeFitCamera(state.nodes.filter(isNodeVisible));
+            }
+          },
+          { signal },
+        );
+      }
+    }
+
+    function destroy() {
+      if (destroyed) return;
+      destroyed = true;
+      ac.abort();
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      if (exitTimerId) {
+        clearTimeout(exitTimerId);
+        exitTimerId = 0;
+      }
+      if (diveTimerId) {
+        clearTimeout(diveTimerId);
+        diveTimerId = 0;
+      }
+      if (state.articleShowTimer) {
+        clearTimeout(state.articleShowTimer);
+        state.articleShowTimer = null;
+      }
+      if (state.articleHideTimer) {
+        clearTimeout(state.articleHideTimer);
+        state.articleHideTimer = null;
+      }
+      if (state.quoteHideTimer) {
+        clearTimeout(state.quoteHideTimer);
+        state.quoteHideTimer = null;
+      }
+      activePreviewReqId += 1;
+      if (resolveExitWait) {
+        const done = resolveExitWait;
+        resolveExitWait = null;
+        done();
+      }
+    }
+
+    resize();
+
+    const ready = warm(dataUrl, fallbackUrl)
+      .then((baseLayout) => {
+        if (destroyed) return;
+        const instance = instantiateLayout(baseLayout);
+        state.nodes = instance.nodes;
+        state.edges = instance.edges;
+        state.nodeMap = instance.nodeMap;
+        state.adjacency = instance.adjacency;
+        state.loaded = true;
+
+        resize();
+        const fitCam = computeFitCamera(state.nodes);
+        const originNode = originPath ? state.nodeMap.get(originPath) : null;
+        const now = performance.now();
+
+        if (!reducedMotionMedia.matches) {
+          state.camera = originNode
+            ? computeNodeZoomCamera(originNode, fitCam.scale * 2.45)
+            : computeCenterZoomCamera(fitCam, 1.45);
+          state.cameraAnim = {
+            start: now,
+            duration: ENTER_DURATION_MS,
+            from: { ...state.camera },
+            to: { ...fitCam },
+            easing: easeOutExpo,
+          };
+          state.revealAnim = {
+            start: now,
+            duration: ENTER_DURATION_MS,
+          };
+          if (originNode) {
+            state.originNodeId = originNode.id;
+            state.originPulseStart = now + 260;
+          }
+        } else {
+          state.camera = { ...fitCam };
+          if (originNode) {
+            state.originNodeId = originNode.id;
+            state.originPulseStart = now;
+          }
+        }
+
+        buildLegend();
+        bindInteractions();
+        rafId = requestAnimationFrame(render);
+      })
+      .catch((error) => {
+        console.error('Failed to load knowledge graph:', error);
+        throw error;
+      });
+
+    return {
+      ready,
+      playExit,
+      destroy,
+      resize,
+    };
   }
 
-  async function init() {
-    resize();
-    const snapshot = consumeTransitionSnapshot();
-    state.returnUrl = resolveReturnUrl(snapshot);
+  window.ShitaoGraph = {
+    warm,
+    mount,
+  };
 
-    try {
-      const payload = await loadGraphPayload();
-      const layout = computeLayout(payload.nodes || [], payload.edges || []);
-      state.nodes = layout.nodes;
-      state.edges = layout.edges;
-      state.nodeMap = layout.nodeMap;
-      state.adjacency = layout.adjacency;
-
-      state.camera = computeFitCamera(state.nodes);
-      buildLegend();
-      bindInteractions();
-      setupIntro(snapshot);
-
-      requestAnimationFrame(render);
-    } catch (error) {
-      console.error('Failed to load knowledge graph:', error);
+  if (document.body?.classList.contains('graph-page')) {
+    const standaloneStage = document.getElementById('graph-stage');
+    if (standaloneStage) {
+      mount(standaloneStage, { mode: 'standalone' });
     }
   }
-
-  init();
 })();
